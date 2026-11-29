@@ -146,7 +146,7 @@ namespace LcdFusion
 
     // Renders each LCD's scene independently and streams it, with a live preview
     // of whichever LCD is being edited.
-    internal sealed class ContentEngine
+    internal sealed partial class ContentEngine
     {
         private readonly object _lock = new object();
         private readonly object _previewLock = new object();
@@ -331,6 +331,7 @@ namespace LcdFusion
             try { ValkyrieDirectService.Stop(); } catch { }
             try { BoWeiDirectService.Stop(); } catch { }
             try { ThermalrightDirectService.Stop(); } catch { }
+            try { ShutdownDynamic(); } catch { }
             Thread thread = _thread;
             if (thread != null && thread != Thread.CurrentThread) thread.Join(2000);
             Thread sensorThread = _sensorThread;
@@ -785,6 +786,7 @@ namespace LcdFusion
             try { ValkyrieDirectService.Stop(); } catch { }
             try { BoWeiDirectService.Stop(); } catch { }
             try { ThermalrightDirectService.Stop(); } catch { }
+            try { ShutdownDynamic(); } catch { }
             Report(true, Loc.T("st.stopped"));
         }
 
@@ -809,7 +811,7 @@ namespace LcdFusion
         {
             lock (_lock)
             {
-                return new ProfileData
+                var p = new ProfileData
                 {
                     Valk = ToData(_valk),
                     BoWei = ToData(_bowei),
@@ -819,8 +821,11 @@ namespace LcdFusion
                     TargetThermal = targetThermal,
                     ActiveValk = activeScreen == ScreenId.Valkyrie,
                     ActiveScreen = (int)activeScreen,
+                    ActiveScreenKey = string.IsNullOrEmpty(_previewScreenKey) ? LcdFusion.Drivers.ScreenKeys.FromLegacy(activeScreen) : _previewScreenKey,
                     Streaming = _streaming
                 };
+                CaptureDynamicLocked(p);
+                return p;
             }
         }
 
@@ -830,6 +835,7 @@ namespace LcdFusion
             ApplyScene(ScreenId.Valkyrie, p.Valk);
             if (p.BoWei != null) ApplyScene(ScreenId.BoWei, p.BoWei);
             ApplyScene(ScreenId.Thermalright, p.Thermal);
+            ApplyDynamic(p);
         }
 
         public void CopyScene(ScreenId from, ScreenId to)
@@ -1150,7 +1156,10 @@ namespace LcdFusion
                     bool previewHasNewWallpaperFrame = previewWpe == null || previewWpe.HasPendingFrame || previewWpe.LastFrameSequence != _lastPreviewSeq || _lastPreviewSeqScreen != previewScreen;
                     if (previewEnabled && (_dirtyPreview || (ShouldRefresh(now, lastPreview, previewInterval) && previewHasNewWallpaperFrame)))
                     {
-                        RenderPreview(previewScreen);
+                        if (!string.IsNullOrEmpty(_previewScreenKey) && !IsLegacyKey(_previewScreenKey))
+                            RenderDynamicPreview(_previewScreenKey);
+                        else
+                            RenderPreview(previewScreen);
                         lastPreview = now;
                         _dirtyPreview = false;
                         if (previewWpe != null)
@@ -1187,6 +1196,8 @@ namespace LcdFusion
                             if (thermalWpe != null) _lastStreamedSeq[2] = thermalWpe.LastFrameSequence;
                         }
                     }
+
+                    TickDynamicScreens(now, delta, streaming);
 
                     int sleepMs = ComputeLoopSleepMs(
                         _engineClock.ElapsedMilliseconds,
@@ -1316,6 +1327,7 @@ namespace LcdFusion
             try { ValkyrieDirectService.Stop(); } catch { }
             try { BoWeiDirectService.Stop(); } catch { }
             try { ThermalrightDirectService.Stop(); } catch { }
+            try { ShutdownDynamic(); } catch { }
         }
 
         private void UnloadWallpaperSourceLocked(LcdScene scene)
@@ -1653,6 +1665,11 @@ namespace LcdFusion
 
         private Bitmap RenderScene(ScreenId screen, int w, int h)
         {
+            return RenderSceneObject(Scene(screen), w, h);
+        }
+
+        private Bitmap RenderSceneObject(LcdScene sceneRef, int w, int h)
+        {
             // Snapshot scene fields + overlay copies under lock, then render unlocked.
             // Because old IBackgroundSource instances are disposed only on the Loop thread,
             // the captured source reference remains valid for the duration of this render call.
@@ -1662,7 +1679,7 @@ namespace LcdFusion
             SensorReading sensors;
             lock (_lock)
             {
-                LcdScene scene = Scene(screen);
+                LcdScene scene = sceneRef;
                 bg = scene.Background; bgColor = scene.BgColor;
                 rotation = scene.Rotation; flip = scene.FlipH; scale = scene.Scale; scaleX = scene.ScaleX; scaleY = scene.ScaleY; panX = scene.PanX; panY = scene.PanY; fit = scene.Fit;
                 bgSource = (bg == BackgroundKind.Image || bg == BackgroundKind.Gif || bg == BackgroundKind.Wallpaper) ? scene.Source : null;

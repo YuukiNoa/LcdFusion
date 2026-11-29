@@ -18,7 +18,7 @@ using System.Windows.Threading;
 
 namespace LcdFusion
 {
-    internal sealed class MainWindow : Window
+    internal sealed partial class MainWindow : Window
     {
         private readonly Brush Bg = Br("#0A0D15");
         private readonly Brush Surface = Br("#141A28");
@@ -52,8 +52,19 @@ namespace LcdFusion
         private static string MetricName(int i) { return Loc.T(MetricKeys[i]); }
         private static string SwatchName(int i) { return Loc.T(SwatchKeys[i]); }
 
+        private sealed class DevicePillRefs
+        {
+            public Border Pill;
+            public Ellipse Dot;
+            public TextBlock State;
+        }
+
         private readonly ContentEngine _engine;
         private ScreenId _activeScreen = ScreenId.Valkyrie;
+        private ScreenId _preferredScreen = ScreenId.Valkyrie;
+        private readonly List<ScreenId> _detectedScreens = new List<ScreenId>();
+        private bool _hasInitialScan;
+        private bool _hasActiveScreen;
         private int _sel = -1;
         private bool _tgtValk = true;
         private bool _tgtBoWei;
@@ -66,12 +77,17 @@ namespace LcdFusion
 
         private Border _windowShell;
         private Button _maxRestoreBtn;
-        private Ellipse _valkDot, _boweiDot, _trDot;
-        private TextBlock _valkState, _boweiState, _trState, _summary;
-        private Border _valkPill, _boweiPill, _trPill;
-        private Button _tabValk, _tabBoWei, _tabThermal;
+        private TextBlock _summary;
+        private WrapPanel _devicePillsPanel;
+        private readonly Dictionary<ScreenId, DevicePillRefs> _devicePills = new Dictionary<ScreenId, DevicePillRefs>();
+        private Border _screenTabsContainer;
+        private WrapPanel _screenTabsPanel;
+        private readonly Dictionary<ScreenId, Button> _screenTabs = new Dictionary<ScreenId, Button>();
         private StackPanel _editorPanel;
         private Border _previewFrame;
+        private StackPanel _previewActiveHost;
+        private Border _previewEmptyState;
+        private TextBlock _previewEmptyText;
         private Grid _previewHost;
         private Border _previewBorder;
         private TextBlock _previewCaption;
@@ -87,10 +103,12 @@ namespace LcdFusion
         private TextBlock _profileDirtyText;
 
         private DeviceSnapshot _snapshot;
+        private bool _lastMythRunning;
+        private bool _lastTrccRunning;
         private WriteableBitmap _previewBitmap;
         private long _lastPreviewSeq;
         private bool _renderingHooked;
-        private bool _previewOccluded;
+        private bool _windowOccluded;
         private long _lastStatusRefreshMs = -10000;
         private readonly System.Diagnostics.Stopwatch _uiClock = System.Diagnostics.Stopwatch.StartNew();
         private ComboBox _profileCombo;
@@ -99,7 +117,7 @@ namespace LcdFusion
         private string _currentProfile = "";
         private System.Windows.Forms.NotifyIcon _tray;
         private System.Drawing.Icon _trayIcon;
-        private System.Windows.Forms.ToolStripMenuItem _trayOpen, _trayExit;
+        private TrayMenuWindow _trayMenu;
         private bool _trayHinted;
         private bool _profileDirty;
         private bool _populatingProfiles;
@@ -207,6 +225,7 @@ namespace LcdFusion
                 _tgtBoWei = BoWeiDirectService.IsDevicePresent();
                 _tgtThermal = false;
             }
+            _preferredScreen = _activeScreen;
 
             Content = BuildUi();
 
@@ -215,6 +234,7 @@ namespace LcdFusion
             _engine.SetPreviewTarget(_activeScreen);
             _engine.Start();
             RebuildEditor();
+            UpdatePreviewPanelState();
             ApplyPreviewAspect();
             MarkProfileClean();
             SetStreaming(autoStream);
@@ -225,7 +245,7 @@ namespace LcdFusion
             _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
             _timer.Tick += OnStatusTimerTick;
             _timer.Start();
-            SetRenderingHooked(true);
+            SetPreviewRendering(false);
             Activated += delegate { OnWindowVisibilityOrFocusChanged(true); };
             Deactivated += delegate { OnWindowVisibilityOrFocusChanged(false); };
             IsVisibleChanged += delegate { OnWindowVisibilityOrFocusChanged(false); };
@@ -282,14 +302,19 @@ namespace LcdFusion
             Content = BuildUi();
             _lastPreviewSeq = 0;
             if (_preview != null && _previewBitmap != null) _preview.Source = _previewBitmap;
+            if (_snapshot != null)
+            {
+                SyncDevicePills(_snapshot);
+                UpdateSummaryText(_snapshot, _lastMythRunning, _lastTrccRunning);
+                RebuildScreenTabs();
+            }
             RebuildEditor();
+            UpdatePreviewPanelState();
             ApplyPreviewAspect();
-            _engine.SetPreviewTarget(_activeScreen);
+            if (_hasActiveScreen) _engine.SetPreviewTarget(_activeScreen);
             RefreshStatus();
-            if (_startButton != null) _startButton.IsEnabled = !_engine.IsStreaming;
-            if (_stopButton != null) _stopButton.IsEnabled = _engine.IsStreaming;
-            if (_trayOpen != null) _trayOpen.Text = Loc.T("tray.open");
-            if (_trayExit != null) _trayExit.Text = Loc.T("tray.exit");
+            UpdateStreamButtons();
+            CloseTrayMenu();
         }
 
         // ---- system tray ------------------------------------------------------------
@@ -302,17 +327,43 @@ namespace LcdFusion
             _tray = new System.Windows.Forms.NotifyIcon { Text = "LCD Fusion", Visible = false };
             if (_trayIcon != null) _tray.Icon = _trayIcon;
             _tray.DoubleClick += delegate { RestoreFromTray(); };
-
-            var menu = new System.Windows.Forms.ContextMenuStrip();
-            _trayOpen = new System.Windows.Forms.ToolStripMenuItem(Loc.T("tray.open"));
-            _trayOpen.Click += delegate { RestoreFromTray(); };
-            _trayExit = new System.Windows.Forms.ToolStripMenuItem(Loc.T("tray.exit"));
-            _trayExit.Click += delegate { Close(); };
-            menu.Items.Add(_trayOpen);
-            menu.Items.Add(_trayExit);
-            _tray.ContextMenuStrip = menu;
+            _tray.MouseUp += OnTrayMouseUp;
 
             StateChanged += OnStateChanged;
+        }
+
+        private void OnTrayMouseUp(object sender, System.Windows.Forms.MouseEventArgs e)
+        {
+            if (e.Button != System.Windows.Forms.MouseButtons.Right) return;
+            if (Dispatcher.CheckAccess()) ShowTrayMenu();
+            else Dispatcher.BeginInvoke(new Action(ShowTrayMenu));
+        }
+
+        private void ShowTrayMenu()
+        {
+            CloseTrayMenu();
+            bool streaming = _engine != null && _engine.IsStreaming;
+            string status = streaming ? Loc.T("st.active") : Loc.T("st.stopped");
+            var menu = new TrayMenuWindow(
+                BuildWindowIcon(),
+                streaming,
+                status,
+                delegate { RestoreFromTray(); },
+                delegate { Close(); });
+            menu.Closed += delegate
+            {
+                if (_trayMenu == menu) _trayMenu = null;
+            };
+            _trayMenu = menu;
+            menu.Show();
+        }
+
+        private void CloseTrayMenu()
+        {
+            if (_trayMenu == null) return;
+            TrayMenuWindow menu = _trayMenu;
+            _trayMenu = null;
+            menu.SafeClose();
         }
 
         private void OnStateChanged(object sender, EventArgs e)
@@ -324,7 +375,8 @@ namespace LcdFusion
                 return;
             }
             _timer.Stop();
-            SetPreviewActive(false);
+            _windowOccluded = true;
+            SetPreviewRendering(false);
             Hide();
             _tray.Visible = true;
             if (!_trayHinted)
@@ -420,6 +472,7 @@ namespace LcdFusion
 
         private void RestoreFromTray()
         {
+            CloseTrayMenu();
             if (_tray != null) _tray.Visible = false;
             _timer.Start();
             Show();
@@ -449,10 +502,11 @@ namespace LcdFusion
 
             // header
             var header = new Grid();
-            header.ColumnDefinitions.Add(new ColumnDefinition());
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var brand = new StackPanel { Orientation = Orientation.Horizontal };
+            var brand = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             var mark = new Image { Source = BuildWindowIcon(), Width = 38, Height = 38, VerticalAlignment = VerticalAlignment.Center };
             RenderOptions.SetBitmapScalingMode(mark, BitmapScalingMode.HighQuality);
             brand.Children.Add(mark);
@@ -462,26 +516,34 @@ namespace LcdFusion
             brand.Children.Add(brandText);
             header.Children.Add(brand);
 
-            var headerRight = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            headerRight.Children.Add(DevicePill(ScreenId.Valkyrie));
-            headerRight.Children.Add(DevicePill(ScreenId.BoWei));
-            headerRight.Children.Add(DevicePill(ScreenId.Thermalright));
-            headerRight.Children.Add(LangSelector());
+            _devicePills.Clear();
+            _devicePillsPanel = new WrapPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(16, 0, 8, -4)
+            };
+            Grid.SetColumn(_devicePillsPanel, 1);
+            header.Children.Add(_devicePillsPanel);
+
+            var headerActions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            headerActions.Children.Add(LangSelector());
             var settingsBtn = Btn(Loc.T("btn.settings"), delegate { ShowSettingsDialog(); }, "BtnGhost");
             settingsBtn.Margin = new Thickness(8, 0, 0, 0);
-            headerRight.Children.Add(settingsBtn);
+            headerActions.Children.Add(settingsBtn);
             var about = Btn(Loc.T("btn.about"), delegate { ShowAboutDialog(); }, "BtnGhost");
             about.Margin = new Thickness(8, 0, 0, 0);
-            headerRight.Children.Add(about);
+            headerActions.Children.Add(about);
             var free = Btn(Loc.T("btn.free"), delegate { FreeDevices(); }, "BtnGhost");
             free.Margin = new Thickness(8, 0, 0, 0);
-            headerRight.Children.Add(free);
-            Grid.SetColumn(headerRight, 1);
-            header.Children.Add(headerRight);
+            headerActions.Children.Add(free);
+            Grid.SetColumn(headerActions, 2);
+            header.Children.Add(headerActions);
             Grid.SetRow(header, 0);
             rootGrid.Children.Add(header);
 
-            _summary = new TextBlock { FontSize = 12, Foreground = MutedBr, Margin = new Thickness(2, 12, 0, 0) };
+            _summary = new TextBlock { Text = _hasInitialScan ? "" : Loc.T("sum.scanning"), FontSize = 12, Foreground = MutedBr, Margin = new Thickness(2, 12, 0, 0) };
             Grid.SetRow(_summary, 1);
             rootGrid.Children.Add(_summary);
 
@@ -585,10 +647,25 @@ namespace LcdFusion
         {
             _engine.Apply(p);
             _tgtValk = p.TargetValk; _tgtBoWei = p.TargetBoWei; _tgtThermal = p.TargetThermal;
-            _activeScreen = ResolveActiveScreen(p);
+            _preferredScreen = ResolveActiveScreen(p);
             _engine.SetTargets(_tgtValk, _tgtBoWei, _tgtThermal);
             _sel = -1;
-            _engine.SetPreviewTarget(_activeScreen);
+            if (_detectedScreens.Count > 0)
+            {
+                if (_detectedScreens.Contains(_preferredScreen))
+                    _activeScreen = _preferredScreen;
+                else if (!_detectedScreens.Contains(_activeScreen))
+                    _activeScreen = _detectedScreens[0];
+                _hasActiveScreen = true;
+                _lastPreviewSeq = 0;
+                _engine.SetPreviewTarget(_activeScreen);
+            }
+            else
+            {
+                _hasActiveScreen = false;
+            }
+            UpdatePreviewVisibility();
+            UpdatePreviewPanelState();
             ApplyPreviewAspect();
             RebuildEditor();
             SetStreaming(p.Streaming);
@@ -601,7 +678,8 @@ namespace LcdFusion
                 SaveProfileAs();
                 return;
             }
-            ProfileService.Save(_currentProfile, _engine.Capture(_tgtValk, _tgtBoWei, _tgtThermal, _activeScreen));
+            ScreenId savedActive = _hasActiveScreen ? _activeScreen : _preferredScreen;
+            ProfileService.Save(_currentProfile, _engine.Capture(_tgtValk, _tgtBoWei, _tgtThermal, savedActive));
             PopulateProfiles();
             MarkProfileClean();
             SetStatus(true, Loc.T("prof.saved") + ": " + _currentProfile);
@@ -612,7 +690,8 @@ namespace LcdFusion
             string def = string.IsNullOrEmpty(_currentProfile) ? "Profile 1" : _currentProfile;
             string name = PromptName(Loc.T("prof.nameTitle"), def);
             if (string.IsNullOrEmpty(name)) return;
-            ProfileService.Save(name, _engine.Capture(_tgtValk, _tgtBoWei, _tgtThermal, _activeScreen));
+            ScreenId savedActive = _hasActiveScreen ? _activeScreen : _preferredScreen;
+            ProfileService.Save(name, _engine.Capture(_tgtValk, _tgtBoWei, _tgtThermal, savedActive));
             _currentProfile = name;
             PopulateProfiles();
             MarkProfileClean();
@@ -714,9 +793,19 @@ namespace LcdFusion
             return result.Trim();
         }
 
-        private Border DevicePill(ScreenId screen)
+        private Border DevicePill(DeviceInfo info)
         {
-            var pill = new Border { Background = Surface2, CornerRadius = new CornerRadius(20), Padding = new Thickness(10, 6, 12, 6), Margin = new Thickness(0, 0, 7, 0), BorderBrush = SoftBr, BorderThickness = new Thickness(1) };
+            ScreenId screen = info.Screen;
+            var pill = new Border
+            {
+                Background = Surface2,
+                CornerRadius = new CornerRadius(20),
+                Padding = new Thickness(10, 6, 12, 6),
+                Margin = new Thickness(0, 0, 7, 4),
+                BorderBrush = SoftBr,
+                BorderThickness = new Thickness(1),
+                Cursor = Cursors.Hand
+            };
             var row = new StackPanel { Orientation = Orientation.Horizontal };
             var dot = new Ellipse { Width = 8, Height = 8, Fill = RedBr, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 7, 0) };
             row.Children.Add(dot);
@@ -725,43 +814,85 @@ namespace LcdFusion
             var state = new TextBlock { Text = "—", FontSize = 11.5, Foreground = MutedBr, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) };
             row.Children.Add(state);
             pill.Child = row;
+            pill.MouseLeftButtonUp += delegate { SwitchTab(screen); };
 
-            switch (screen)
-            {
-                case ScreenId.BoWei:
-                    _boweiPill = pill; _boweiDot = dot; _boweiState = state;
-                    break;
-                case ScreenId.Thermalright:
-                    _trPill = pill; _trDot = dot; _trState = state;
-                    break;
-                default:
-                    _valkPill = pill; _valkDot = dot; _valkState = state;
-                    break;
-            }
-            UpdateDeviceTooltips();
+            var refs = new DevicePillRefs { Pill = pill, Dot = dot, State = state };
+            _devicePills[screen] = refs;
+            SetDevice(info, refs);
             return pill;
+        }
+
+        private void SyncDevicePills(DeviceSnapshot snap)
+        {
+            if (_devicePillsPanel == null) return;
+            List<DeviceInfo> detected = snap != null ? snap.GetDetected() : new List<DeviceInfo>();
+
+            bool sameSet = detected.Count == _devicePills.Count && _devicePillsPanel.Children.Count == detected.Count;
+            if (sameSet)
+            {
+                for (int i = 0; i < detected.Count; i++)
+                {
+                    DevicePillRefs existing;
+                    if (!_devicePills.TryGetValue(detected[i].Screen, out existing) ||
+                        !ReferenceEquals(_devicePillsPanel.Children[i], existing.Pill))
+                    {
+                        sameSet = false;
+                        break;
+                    }
+                }
+            }
+
+            if (sameSet)
+            {
+                for (int i = 0; i < detected.Count; i++)
+                {
+                    DevicePillRefs existing;
+                    if (_devicePills.TryGetValue(detected[i].Screen, out existing))
+                        SetDevice(detected[i], existing);
+                }
+                return;
+            }
+
+            _devicePillsPanel.Children.Clear();
+            _devicePills.Clear();
+            for (int i = 0; i < detected.Count; i++)
+                _devicePillsPanel.Children.Add(DevicePill(detected[i]));
         }
 
         private void UpdateDeviceTooltips()
         {
-            if (_valkPill != null)
+            foreach (KeyValuePair<ScreenId, DevicePillRefs> kv in _devicePills)
             {
-                string sn = ValkyrieDirectService.DetectedSerial;
-                _valkPill.ToolTip = ProductCatalog.Valkyrie.Model + " · " +
-                    ValkyrieDirectService.Width + "×" + ValkyrieDirectService.Height +
-                    (string.IsNullOrEmpty(sn) ? "" : " · SN " + sn);
+                DeviceInfo info = _snapshot != null ? _snapshot.Get(kv.Key) : null;
+                kv.Value.Pill.ToolTip = DeviceTooltip(kv.Key, info);
             }
-            if (_boweiPill != null)
+        }
+
+        private static string DeviceTooltip(ScreenId screen, DeviceInfo info)
+        {
+            switch (screen)
             {
-                string sn = BoWeiDirectService.DetectedSerial;
-                _boweiPill.ToolTip = ProductCatalog.BoWei.Model + " · " +
-                    BoWeiDirectService.Width + "×" + BoWeiDirectService.Height +
-                    (string.IsNullOrEmpty(sn) ? "" : " · SN " + sn);
-            }
-            if (_trPill != null)
-            {
-                _trPill.ToolTip = ProductCatalog.Thermalright.Model + " · " +
-                    ThermalrightDirectService.CanvasWidth + "×" + ThermalrightDirectService.CanvasHeight;
+                case ScreenId.Valkyrie:
+                {
+                    string sn = ValkyrieDirectService.DetectedSerial;
+                    return ProductCatalog.Valkyrie.Model + " · " +
+                        ValkyrieDirectService.Width + "×" + ValkyrieDirectService.Height +
+                        (string.IsNullOrEmpty(sn) ? "" : " · SN " + sn);
+                }
+                case ScreenId.BoWei:
+                {
+                    string sn = BoWeiDirectService.DetectedSerial;
+                    return ProductCatalog.BoWei.Model + " · " +
+                        BoWeiDirectService.Width + "×" + BoWeiDirectService.Height +
+                        (string.IsNullOrEmpty(sn) ? "" : " · SN " + sn);
+                }
+                case ScreenId.Thermalright:
+                    return ProductCatalog.Thermalright.Model + " · " +
+                        ThermalrightDirectService.CanvasWidth + "×" + ThermalrightDirectService.CanvasHeight;
+                default:
+                    return info != null && !string.IsNullOrEmpty(info.WindowsName)
+                        ? info.WindowsName + " (" + info.HardwareId + ")"
+                        : ScreenDisplayName(screen);
             }
         }
 
@@ -781,19 +912,24 @@ namespace LcdFusion
             grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             grid.RowDefinitions.Add(new RowDefinition());
 
-            var seg = new Border { Background = Panel, CornerRadius = new CornerRadius(11), Padding = new Thickness(4), BorderBrush = SoftBr, BorderThickness = new Thickness(1), HorizontalAlignment = HorizontalAlignment.Left };
-            var segRow = new StackPanel { Orientation = Orientation.Horizontal };
-            _tabValk = SegButton("Valkyrie", ScreenId.Valkyrie);
-            _tabBoWei = SegButton("BoWei", ScreenId.BoWei);
-            _tabThermal = SegButton("Thermalright", ScreenId.Thermalright);
-            segRow.Children.Add(_tabValk);
-            segRow.Children.Add(_tabBoWei);
-            segRow.Children.Add(_tabThermal);
-            seg.Child = segRow;
-            Grid.SetRow(seg, 0);
-            grid.Children.Add(seg);
+            _screenTabs.Clear();
+            _screenTabsContainer = new Border
+            {
+                Background = Panel,
+                CornerRadius = new CornerRadius(11),
+                Padding = new Thickness(4),
+                BorderBrush = SoftBr,
+                BorderThickness = new Thickness(1),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 0, 0, 16),
+                Visibility = Visibility.Collapsed
+            };
+            _screenTabsPanel = new WrapPanel { Orientation = Orientation.Horizontal };
+            _screenTabsContainer.Child = _screenTabsPanel;
+            Grid.SetRow(_screenTabsContainer, 0);
+            grid.Children.Add(_screenTabsContainer);
 
-            var sv = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Margin = new Thickness(0, 16, 0, 0) };
+            var sv = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
             _editorPanel = new StackPanel { Margin = new Thickness(0, 0, 8, 0) };
             sv.Content = _editorPanel;
             Grid.SetRow(sv, 1);
@@ -801,6 +937,27 @@ namespace LcdFusion
 
             card.Child = grid;
             return card;
+        }
+
+        private void RebuildScreenTabs()
+        {
+            if (_screenTabsPanel == null || _screenTabsContainer == null) return;
+            _screenTabsPanel.Children.Clear();
+            _screenTabs.Clear();
+            for (int i = 0; i < _detectedScreens.Count; i++)
+            {
+                ScreenId s = _detectedScreens[i];
+                Button tab = SegButton(ScreenDisplayName(s), s);
+                _screenTabs[s] = tab;
+                _screenTabsPanel.Children.Add(tab);
+            }
+            AppendDynamicScreenTabs();
+            _screenTabsContainer.Visibility = _hasActiveScreen && (_detectedScreens.Count > 0 || _detectedDynamicScreens.Count > 0)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+            foreach (KeyValuePair<ScreenId, Button> kv in _screenTabs)
+                StyleTab(kv.Value, _hasActiveScreen && string.IsNullOrEmpty(_activeDynamicKey) && kv.Key == _activeScreen);
+            StyleDynamicTabs();
         }
 
         private Border PreviewColumn()
@@ -811,7 +968,8 @@ namespace LcdFusion
 
             _previewFrame = new Border { Background = Panel, CornerRadius = new CornerRadius(12), BorderBrush = SoftBr, BorderThickness = new Thickness(1), Padding = new Thickness(6), Margin = new Thickness(0, 12, 0, 0) };
             _previewFrame.SizeChanged += delegate { ApplyPreviewAspect(); };
-            var center = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
+            var frameContent = new Grid();
+            _previewActiveHost = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
             _previewHost = new Grid { Background = Brushes.Transparent, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, ClipToBounds = true };
             _previewBorder = new Border { Background = Br("#05070C"), CornerRadius = new CornerRadius(8), BorderBrush = BorderBr, BorderThickness = new Thickness(1), ClipToBounds = true, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(14) };
             _preview = new Image { Stretch = Stretch.Fill, SnapsToDevicePixels = true };
@@ -826,10 +984,30 @@ namespace LcdFusion
             _previewHost.MouseMove += PreviewMove;
             _previewHost.MouseLeftButtonUp += PreviewUp;
             _previewHost.MouseLeave += PreviewLeave;
-            center.Children.Add(_previewHost);
+            _previewActiveHost.Children.Add(_previewHost);
             _previewCaption = new TextBlock { Text = "", Foreground = MutedBr, FontSize = 11.5, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 2, 0, 8) };
-            center.Children.Add(_previewCaption);
-            _previewFrame.Child = center;
+            _previewActiveHost.Children.Add(_previewCaption);
+            frameContent.Children.Add(_previewActiveHost);
+
+            _previewEmptyText = new TextBlock
+            {
+                Text = Loc.T("empty.scanningTitle"),
+                Foreground = MutedBr,
+                FontSize = 12.5,
+                TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _previewEmptyState = new Border
+            {
+                MinHeight = 200,
+                Padding = new Thickness(24),
+                Child = _previewEmptyText,
+                Visibility = Visibility.Collapsed
+            };
+            frameContent.Children.Add(_previewEmptyState);
+            _previewFrame.Child = frameContent;
             stack.Children.Add(_previewFrame);
 
             _previewHint = new TextBlock { Text = Loc.T("preview.hint"), Foreground = MutedBr, FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(2, 12, 0, 0) };
@@ -856,6 +1034,26 @@ namespace LcdFusion
             sv.Content = stack;
             card.Child = sv;
             return card;
+        }
+
+        private void UpdatePreviewPanelState()
+        {
+            if (_previewActiveHost != null)
+                _previewActiveHost.Visibility = _hasActiveScreen ? Visibility.Visible : Visibility.Collapsed;
+            if (_previewEmptyState != null)
+                _previewEmptyState.Visibility = _hasActiveScreen ? Visibility.Collapsed : Visibility.Visible;
+            if (_previewEmptyText != null && !_hasActiveScreen)
+                _previewEmptyText.Text = _hasInitialScan ? Loc.T("empty.previewPlaceholder") : Loc.T("empty.scanningTitle");
+            if (_previewHint != null)
+                _previewHint.Visibility = _hasActiveScreen ? Visibility.Visible : Visibility.Collapsed;
+            UpdateStreamButtons();
+        }
+
+        private void UpdateStreamButtons()
+        {
+            bool streaming = _engine != null && _engine.IsStreaming;
+            if (_startButton != null) _startButton.IsEnabled = _hasActiveScreen && !streaming;
+            if (_stopButton != null) _stopButton.IsEnabled = streaming;
         }
 
         private void ShowSettingsDialog()
@@ -1088,12 +1286,24 @@ namespace LcdFusion
                 for (int i = 0; i < scaleOptions.Length; i++)
                     StyleChip(scaleButtons[i], _wallpaperRenderScale == scaleOptions[i]);
 
-                int vw, vh, bw, bh;
-                _engine.EffectiveWallpaperRenderSize(ScreenId.Valkyrie, out vw, out vh);
-                _engine.EffectiveWallpaperRenderSize(ScreenId.BoWei, out bw, out bh);
-                int vfps = _engine.EffectiveWallpaperFps(ScreenId.Valkyrie);
-                int bfps = _engine.EffectiveWallpaperFps(ScreenId.BoWei);
-                string summary = string.Format("Valkyrie {0}×{1}@{2}fps · BoWei {3}×{4}@{5}fps", vw, vh, vfps, bw, bh, bfps);
+                string summary;
+                if (_detectedScreens.Count > 0)
+                {
+                    var parts = new List<string>(_detectedScreens.Count);
+                    for (int i = 0; i < _detectedScreens.Count; i++)
+                    {
+                        ScreenId s = _detectedScreens[i];
+                        int sw, sh;
+                        _engine.EffectiveWallpaperRenderSize(s, out sw, out sh);
+                        int sfps = _engine.EffectiveWallpaperFps(s);
+                        parts.Add(string.Format("{0} {1}×{2}@{3}fps", ScreenDisplayName(s), sw, sh, sfps));
+                    }
+                    summary = string.Join(" · ", parts);
+                }
+                else
+                {
+                    summary = Loc.T("sum.none");
+                }
                 perfHintText.Text = Loc.T("rt.perfHint", summary);
             };
 
@@ -1522,12 +1732,31 @@ namespace LcdFusion
 
         private void RebuildEditor()
         {
-            StyleTab(_tabValk, _activeScreen == ScreenId.Valkyrie);
-            StyleTab(_tabBoWei, _activeScreen == ScreenId.BoWei);
-            StyleTab(_tabThermal, _activeScreen == ScreenId.Thermalright);
+            if (_screenTabsContainer != null)
+                _screenTabsContainer.Visibility = _hasActiveScreen && _detectedScreens.Count > 0
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+            foreach (KeyValuePair<ScreenId, Button> kv in _screenTabs)
+                StyleTab(kv.Value, _hasActiveScreen && kv.Key == _activeScreen);
+
+            _editorPanel.Children.Clear();
+            _stretchXSlider = null; _stretchYSlider = null;
+            _stretchXText = null; _stretchYText = null;
+
+            if (!_hasActiveScreen)
+            {
+                _editorPanel.Children.Add(BuildEmptyEditorState());
+                RefreshPreviewOverlay();
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(_activeDynamicKey) && TryRebuildDynamicEditor())
+            {
+                RefreshPreviewOverlay();
+                return;
+            }
 
             LcdScene scene = _engine.Scene(_activeScreen);
-            _editorPanel.Children.Clear();
 
             var target = new CheckBox { Content = Loc.T("tgt.stream"), IsChecked = GetTarget(_activeScreen), Foreground = TextBr, FontSize = 13.5, FontWeight = FontWeights.SemiBold };
             target.Checked += delegate { SetTarget(true); };
@@ -1545,14 +1774,19 @@ namespace LcdFusion
 
             _editorPanel.Children.Add(BuildOrientationControl());
 
-            var screenRow = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };
-            foreach (ScreenId other in new[] { ScreenId.Valkyrie, ScreenId.BoWei, ScreenId.Thermalright })
+            if (_detectedScreens.Count > 1)
             {
-                if (other == _activeScreen) continue;
-                ScreenId dest = other;
-                screenRow.Children.Add(Chip(Loc.T("screen.copyTo", ScreenDisplayName(dest)), delegate { CopyActiveSceneTo(dest); }));
+                var screenRow = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };
+                for (int i = 0; i < _detectedScreens.Count; i++)
+                {
+                    ScreenId other = _detectedScreens[i];
+                    if (other == _activeScreen) continue;
+                    ScreenId dest = other;
+                    screenRow.Children.Add(Chip(Loc.T("screen.copyTo", ScreenDisplayName(dest)), delegate { CopyActiveSceneTo(dest); }));
+                }
+                if (screenRow.Children.Count > 0)
+                    _editorPanel.Children.Add(screenRow);
             }
-            _editorPanel.Children.Add(screenRow);
 
             _editorPanel.Children.Add(SectionLabel(Loc.T("sec.background"), 18));
             var bgRow = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
@@ -1637,6 +1871,60 @@ namespace LcdFusion
                 _editorPanel.Children.Add(OverlayEditor(scene.Overlays[_sel]));
 
             RefreshPreviewOverlay();
+        }
+
+        private UIElement BuildEmptyEditorState()
+        {
+            var box = new Border
+            {
+                Background = Panel,
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(22),
+                BorderBrush = SoftBr,
+                BorderThickness = new Thickness(1)
+            };
+            var stack = new StackPanel();
+            if (!_hasInitialScan)
+            {
+                stack.Children.Add(new TextBlock
+                {
+                    Text = Loc.T("empty.scanningTitle"),
+                    Foreground = MutedBr,
+                    FontSize = 13.5,
+                    TextWrapping = TextWrapping.Wrap
+                });
+                box.Child = stack;
+                return box;
+            }
+
+            stack.Children.Add(new TextBlock
+            {
+                Text = Loc.T("empty.noScreenTitle"),
+                Foreground = TextBr,
+                FontSize = 15,
+                FontWeight = FontWeights.SemiBold,
+                TextWrapping = TextWrapping.Wrap
+            });
+            stack.Children.Add(new TextBlock
+            {
+                Text = Loc.T("empty.noScreenDesc"),
+                Foreground = MutedBr,
+                FontSize = 12.5,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 8, 0, 0)
+            });
+
+            var actions = new WrapPanel { Margin = new Thickness(0, 16, 0, 0) };
+            var rescanBtn = Btn(Loc.T("btn.rescan"), delegate { RefreshStatus(); }, "BtnPrimary");
+            rescanBtn.Margin = new Thickness(0, 0, 10, 6);
+            actions.Children.Add(rescanBtn);
+            var freeBtn = Btn(Loc.T("btn.free"), delegate { FreeDevices(); }, "BtnGhost");
+            freeBtn.Margin = new Thickness(0, 0, 0, 6);
+            actions.Children.Add(freeBtn);
+            stack.Children.Add(actions);
+
+            box.Child = stack;
+            return box;
         }
 
         private UIElement BuildValkyriePanelSelector()
@@ -2536,16 +2824,25 @@ namespace LcdFusion
 
         private void SwitchTab(ScreenId screen)
         {
-            if (_activeScreen == screen) return;
+            if (!_detectedScreens.Contains(screen)) return;
+            _preferredScreen = screen;
+            if (_hasActiveScreen && string.IsNullOrEmpty(_activeDynamicKey) && _activeScreen == screen) return;
+            _activeDynamicKey = "";
             _activeScreen = screen;
+            _hasActiveScreen = true;
             _sel = -1;
+            _lastPreviewSeq = 0;
             _engine.SetPreviewTarget(screen);
+            StyleDynamicTabs();
+            UpdatePreviewVisibility();
+            UpdatePreviewPanelState();
             ApplyPreviewAspect();
             RebuildEditor();
         }
 
         private void StartStreaming()
         {
+            if (!_hasActiveScreen) return;
             if (!_tgtValk && !_tgtBoWei && !_tgtThermal)
             {
                 MessageBox.Show(this, Loc.T("msg.noTarget"), "LCD Fusion");
@@ -2569,8 +2866,7 @@ namespace LcdFusion
             {
                 _engine.StopStreaming();
             }
-            if (_startButton != null) _startButton.IsEnabled = !on;
-            if (_stopButton != null) _stopButton.IsEnabled = on;
+            UpdateStreamButtons();
         }
 
         private void FreeDevices()
@@ -2642,6 +2938,7 @@ namespace LcdFusion
 
         private void PreviewDown(object sender, MouseButtonEventArgs e)
         {
+            if (!_hasActiveScreen) return;
             double fx, fy; Frac(e, out fx, out fy);
             Point pt = e.GetPosition(_previewBorder);
             LcdScene scene = _engine.Scene(_activeScreen);
@@ -2676,6 +2973,7 @@ namespace LcdFusion
 
         private void PreviewMove(object sender, MouseEventArgs e)
         {
+            if (!_hasActiveScreen) return;
             Point pt = e.GetPosition(_previewBorder);
             if (_drag == DragMode.None || e.LeftButton != MouseButtonState.Pressed)
             {
@@ -2775,6 +3073,11 @@ namespace LcdFusion
         private void UpdatePreviewCursor(Point pt)
         {
             if (_previewHost == null) return;
+            if (!_hasActiveScreen)
+            {
+                _previewHost.Cursor = Cursors.Arrow;
+                return;
+            }
             LcdScene scene = _engine.Scene(_activeScreen);
             if (scene.HasTransformableMedia() && scene.Fit == FitMode.Stretch)
             {
@@ -2873,6 +3176,7 @@ namespace LcdFusion
         {
             if (_previewOverlay == null || _previewBorder == null) return;
             _previewOverlay.Children.Clear();
+            if (!_hasActiveScreen) return;
             double w = (!double.IsNaN(_previewBorder.Width) && _previewBorder.Width > 0) ? _previewBorder.Width : _previewBorder.ActualWidth;
             double h = (!double.IsNaN(_previewBorder.Height) && _previewBorder.Height > 0) ? _previewBorder.Height : _previewBorder.ActualHeight;
             if (double.IsNaN(w) || double.IsNaN(h) || w <= 0 || h <= 0) return;
@@ -3022,7 +3326,7 @@ namespace LcdFusion
             Dispatcher.BeginInvoke(new Action(delegate
             {
                 SetStatus(ok, message);
-                if (!ok) { _startButton.IsEnabled = !_engine.IsStreaming; _stopButton.IsEnabled = _engine.IsStreaming; }
+                if (!ok) UpdateStreamButtons();
             }));
         }
 
@@ -3035,12 +3339,13 @@ namespace LcdFusion
 
         private void OnRender(object sender, EventArgs e)
         {
+            if (!_hasActiveScreen) return;
             _engine.TryConsumePreview(ref _lastPreviewSeq, UpdatePreviewBitmap);
         }
 
         private void UpdatePreviewBitmap(byte[] bgra, int width, int height, int stride)
         {
-            if (_preview == null || bgra == null || width <= 0 || height <= 0) return;
+            if (!_hasActiveScreen || _preview == null || bgra == null || width <= 0 || height <= 0) return;
             try
             {
                 if (_previewBitmap == null || _previewBitmap.PixelWidth != width || _previewBitmap.PixelHeight != height)
@@ -3065,9 +3370,8 @@ namespace LcdFusion
             else CompositionTarget.Rendering -= OnRender;
         }
 
-        private void SetPreviewActive(bool active)
+        private void SetPreviewRendering(bool active)
         {
-            _previewOccluded = !active;
             _engine.SetPreviewEnabled(active);
             SetRenderingHooked(active);
         }
@@ -3083,23 +3387,25 @@ namespace LcdFusion
         {
             if (!IsVisible || WindowState == WindowState.Minimized)
             {
-                SetPreviewActive(false);
+                _windowOccluded = true;
+                SetPreviewRendering(false);
                 return;
             }
             if (IsActive)
             {
-                SetPreviewActive(true);
+                _windowOccluded = false;
+                SetPreviewRendering(_hasActiveScreen);
                 return;
             }
             IntPtr hwnd = new WindowInteropHelper(this).Handle;
-            bool occluded = hwnd != IntPtr.Zero && IsWindowCompletelyOccluded(hwnd);
-            SetPreviewActive(!occluded);
+            _windowOccluded = hwnd != IntPtr.Zero && IsWindowCompletelyOccluded(hwnd);
+            SetPreviewRendering(!_windowOccluded && _hasActiveScreen);
         }
 
         private void OnStatusTimerTick(object sender, EventArgs e)
         {
             UpdatePreviewVisibility();
-            if (!IsVisible || WindowState == WindowState.Minimized || _previewOccluded) return;
+            if (!IsVisible || WindowState == WindowState.Minimized || _windowOccluded) return;
             if (_uiClock.ElapsedMilliseconds - _lastStatusRefreshMs < 3000) return;
             RefreshStatus();
         }
@@ -3165,6 +3471,12 @@ namespace LcdFusion
         private void ApplyPreviewAspect()
         {
             if (_previewBorder == null) return;
+            if (!_hasActiveScreen)
+            {
+                if (_previewCaption != null) _previewCaption.Text = "";
+                RefreshPreviewOverlay();
+                return;
+            }
             int nw, nh;
             _engine.CanvasSize(_activeScreen, out nw, out nh);
             double availW = (_previewFrame != null && _previewFrame.ActualWidth > 80)
@@ -3229,21 +3541,117 @@ namespace LcdFusion
         private void ApplyStatus(DeviceSnapshot snap, bool myth, bool trcc)
         {
             _snapshot = snap;
-            SetDevice(snap.Valkyrie, _valkDot, _valkState);
-            SetDevice(snap.BoWei, _boweiDot, _boweiState);
-            SetDevice(snap.Thermalright, _trDot, _trState);
-            int healthy = (snap.Valkyrie.IsHealthy ? 1 : 0) + (snap.BoWei.IsHealthy ? 1 : 0) + (snap.Thermalright.IsHealthy ? 1 : 0);
-            string summary = healthy == 0 ? Loc.T("sum.none") : (healthy == 3 ? Loc.T("sum.both") : Loc.T("sum.count", healthy));
+            _lastMythRunning = myth;
+            _lastTrccRunning = trcc;
+
+            _engine.SyncDynamicScreens(snap, ProfileService.LoadSettings());
+
+            List<DeviceInfo> detectedInfos = snap.GetDetected();
+            var nextDetected = new List<ScreenId>(detectedInfos.Count);
+            var nextDynamic = new List<DeviceInfo>();
+            for (int i = 0; i < detectedInfos.Count; i++)
+            {
+                if (detectedInfos[i].IsDynamic)
+                    nextDynamic.Add(detectedInfos[i]);
+                else
+                    nextDetected.Add(detectedInfos[i].Screen);
+            }
+
+            bool dynamicChanged = !DynamicScreenListEquals(_detectedDynamicScreens, nextDynamic);
+            bool listChanged = !_hasInitialScan || !ScreenListEquals(_detectedScreens, nextDetected) || dynamicChanged;
+            _hasInitialScan = true;
+
+            SyncDevicePills(snap);
+            UpdateSummaryText(snap, myth, trcc);
+
+            if (listChanged)
+            {
+                bool wasActive = _hasActiveScreen;
+                ScreenId prevScreen = _activeScreen;
+
+                _detectedScreens.Clear();
+                _detectedScreens.AddRange(nextDetected);
+                _detectedDynamicScreens.Clear();
+                _detectedDynamicScreens.AddRange(nextDynamic);
+
+                if (_detectedScreens.Count == 0 && _detectedDynamicScreens.Count == 0)
+                {
+                    _hasActiveScreen = false;
+                    _activeDynamicKey = "";
+                    _sel = -1;
+                }
+                else if (_detectedScreens.Count == 0 && _detectedDynamicScreens.Count > 0)
+                {
+                    _hasActiveScreen = true;
+                    if (!ContainsDynamicKey(_detectedDynamicScreens, _activeDynamicKey))
+                        _activeDynamicKey = _detectedDynamicScreens[0].ScreenKey;
+                    _sel = -1;
+                    _lastPreviewSeq = 0;
+                    _engine.SetPreviewTarget(_activeDynamicKey);
+                }
+                else
+                {
+                    _hasActiveScreen = true;
+                    if (!string.IsNullOrEmpty(_activeDynamicKey) && !ContainsDynamicKey(_detectedDynamicScreens, _activeDynamicKey))
+                        _activeDynamicKey = "";
+                    if (string.IsNullOrEmpty(_activeDynamicKey))
+                    {
+                        if (!(wasActive && _detectedScreens.Contains(_activeScreen)))
+                        {
+                            _activeScreen = _detectedScreens.Contains(_preferredScreen)
+                                ? _preferredScreen
+                                : _detectedScreens[0];
+                        }
+                        if (!wasActive || _activeScreen != prevScreen)
+                        {
+                            _sel = -1;
+                            _lastPreviewSeq = 0;
+                            _engine.SetPreviewTarget(_activeScreen);
+                        }
+                    }
+                }
+
+                RebuildScreenTabs();
+                UpdatePreviewVisibility();
+                UpdatePreviewPanelState();
+                ApplyPreviewAspect();
+                RebuildEditor();
+            }
+        }
+
+        private void UpdateSummaryText(DeviceSnapshot snap, bool myth, bool trcc)
+        {
+            if (_summary == null || snap == null) return;
+            int detected = snap.GetDetected().Count;
+            int healthy = snap.HealthyCount;
+            string summary;
+            if (detected == 0)
+                summary = Loc.T("sum.none");
+            else if (healthy == 0)
+                summary = Loc.T("sum.detectedErrors", detected);
+            else
+                summary = Loc.T("sum.count", healthy);
+
             if (myth || trcc)
                 summary = Loc.T("sum.busy", myth && trcc ? "Myth.Cool + TRCC" : myth ? "Myth.Cool" : "TRCC");
             _summary.Text = summary + "   ·   " + Loc.T("sum.updated") + " " + snap.CheckedAt.ToString("HH:mm:ss");
         }
 
-        private void SetDevice(DeviceInfo info, Ellipse dot, TextBlock state)
+        private void SetDevice(DeviceInfo info, DevicePillRefs refs)
         {
-            dot.Fill = info.IsHealthy ? GreenBr : RedBr;
-            state.Foreground = info.IsHealthy ? GreenBr : MutedBr;
-            state.Text = info.IsHealthy ? Loc.T("dev.ready") : info.Present ? Loc.T("dev.error") + " " + info.ErrorCode : Loc.T("dev.absent");
+            if (info == null || refs == null) return;
+            refs.Dot.Fill = info.IsHealthy ? GreenBr : RedBr;
+            refs.State.Foreground = info.IsHealthy ? GreenBr : MutedBr;
+            refs.State.Text = info.IsHealthy ? Loc.T("dev.ready") : info.Present ? Loc.T("dev.error") + " " + info.ErrorCode : Loc.T("dev.absent");
+            refs.Pill.ToolTip = DeviceTooltip(info.Screen, info);
+        }
+
+        private static bool ScreenListEquals(List<ScreenId> a, List<ScreenId> b)
+        {
+            if (a.Count != b.Count) return false;
+            for (int i = 0; i < a.Count; i++)
+                if (a[i] != b[i]) return false;
+            return true;
         }
 
         // ---- widgets ----------------------------------------------------------------
@@ -3450,9 +3858,15 @@ namespace LcdFusion
                 try { _hwndSource.RemoveHook(WndProcHook); } catch { }
                 _hwndSource = null;
             }
+            CloseTrayMenu();
             if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
             if (_trayIcon != null) { _trayIcon.Dispose(); _trayIcon = null; }
-            try { ProfileService.SaveLast(_engine.Capture(_tgtValk, _tgtBoWei, _tgtThermal, _activeScreen)); } catch { }
+            try
+            {
+                ScreenId savedActive = _hasActiveScreen ? _activeScreen : _preferredScreen;
+                ProfileService.SaveLast(_engine.Capture(_tgtValk, _tgtBoWei, _tgtThermal, savedActive));
+            }
+            catch { }
             SaveCurrentSettings();
             ValkyrieDirectService.PanelChanged -= OnHardwarePanelChanged;
             BoWeiDirectService.PanelChanged -= OnHardwarePanelChanged;

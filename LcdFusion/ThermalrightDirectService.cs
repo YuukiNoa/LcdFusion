@@ -12,6 +12,8 @@ namespace LcdFusion
     {
         public const int CanvasWidth = 1920;
         public const int CanvasHeight = 462;
+        public static int DetectedWidth { get; private set; } = CanvasWidth;
+        public static int DetectedHeight { get; private set; } = CanvasHeight;
         private static readonly object Sync = new object();
         private static readonly ManualResetEvent FrameSent = new ManualResetEvent(false);
         private static readonly AutoResetEvent WakeStream = new AutoResetEvent(false);
@@ -92,11 +94,14 @@ namespace LcdFusion
                 byte[] init = new byte[2048];
                 init[0] = 0x02;
                 init[1] = 0xFF;
+                init[8] = 0x01;
 
                 DirectSendResult transfer = WriteBlock(writer, init);
                 if (!transfer.Success) throw new IOException(transfer.Message);
-                transfer = ReadAck(reader, "handshake");
+                byte[] handshakeReply;
+                transfer = ReadAck(reader, "handshake", out handshakeReply);
                 if (!transfer.Success) throw new IOException(transfer.Message);
+                DetectTrofeoVariant(handshakeReply);
 
                 while (true)
                 {
@@ -199,9 +204,24 @@ namespace LcdFusion
                 : Fail("Handshake Thermalright fallito: " + code + " (" + transferred + ").");
         }
 
+        private static void DetectTrofeoVariant(byte[] reply)
+        {
+            if (reply == null || reply.Length < 10) return;
+            byte kind = reply[8];
+            if (kind == 4) { DetectedWidth = 480; DetectedHeight = 1280; }
+            else if (kind == 5) { DetectedWidth = 440; DetectedHeight = 1920; }
+            else { DetectedWidth = CanvasWidth; DetectedHeight = CanvasHeight; }
+        }
+
         private static DirectSendResult ReadAck(UsbEndpointReader reader, string phase)
         {
-            byte[] reply = new byte[512];
+            byte[] ignored;
+            return ReadAck(reader, phase, out ignored);
+        }
+
+        private static DirectSendResult ReadAck(UsbEndpointReader reader, string phase, out byte[] reply)
+        {
+            reply = new byte[512];
             int transferred;
             ErrorCode code = reader.Read(reply, 500, out transferred);
             if (code != ErrorCode.None || transferred < 2 || reply[0] != 0x03 || reply[1] != 0xFF)

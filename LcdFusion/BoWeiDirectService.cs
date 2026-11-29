@@ -261,7 +261,14 @@ namespace LcdFusion
                 startFrameCmd[1] = (byte)(CmdStartFrame >> 8);
                 startFrameCmd[2] = 4; // payload_len = 4 (u32 frame byte count)
 
+                byte[] heartbeatCmd = new byte[10];
+                heartbeatCmd[0] = 0x0F;
+                heartbeatCmd[1] = 0x00;
+                heartbeatCmd[2] = 4;
+                PutU32(heartbeatCmd, 6, 0x12345678u);
+
                 Stopwatch sw = Stopwatch.StartNew();
+                long lastIoMs = 0;
 
                 while (true)
                 {
@@ -318,6 +325,17 @@ namespace LcdFusion
                     {
                         lock (Sync) { _inUseFrame = null; }
                         FrameSent.Set();
+                    lastIoMs = sw.ElapsedMilliseconds;
+                        if (sw.ElapsedMilliseconds - lastIoMs >= 1000)
+                        {
+                            try
+                            {
+                                WritePipeWithZlp(hWinUsb, heartbeatCmd, 0, heartbeatCmd.Length);
+                                ReadCommandReply(hWinUsb, 0x000F, readBuf);
+                            }
+                            catch { }
+                            lastIoMs = sw.ElapsedMilliseconds;
+                        }
                         Thread.Sleep(20);
                         continue;
                     }
@@ -343,6 +361,7 @@ namespace LcdFusion
                     }
 
                     FrameSent.Set();
+                    lastIoMs = sw.ElapsedMilliseconds;
 
                     int elapsed = (int)(sw.ElapsedMilliseconds - frameStart);
                     int sleepMs = TargetFrameMs - elapsed;

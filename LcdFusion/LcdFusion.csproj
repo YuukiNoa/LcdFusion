@@ -43,6 +43,12 @@
     <Compile Include="..\protocol\ValkyrieHidInitializer.cs" Link="protocol\ValkyrieHidInitializer.cs" />
   </ItemGroup>
 
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
+      <_Parameter1>LcdFusion.Tests</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+
   <!-- Legal notices must ship with the app; the About dialog reads these files. -->
   <ItemGroup>
     <None Include="..\LICENSE" Link="LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />

@@ -399,6 +399,10 @@ namespace LcdFusion
 
         private static byte[] BuildFrame(byte[] bgra, int width, int height, byte[] frame)
         {
+            ValkyriePanelSpec spec = ProductCatalog.FindValkyriePanel(_panelMode) ?? ProductCatalog.FindValkyriePanel(width, height);
+            if (spec != null && spec.IsBgr888)
+                return BuildBgr888Frame(bgra, width, height, spec.Clamp0xFF, frame);
+
             int expected = 8 + width * height * 2 + 8;
             if (frame == null || frame.Length != expected)
                 frame = new byte[expected];
@@ -448,6 +452,47 @@ namespace LcdFusion
             frame[destination + 5] = 0;
             frame[destination + 6] = 0;
             frame[destination + 7] = 0;
+            return frame;
+        }
+
+        internal static byte[] BuildBgr888Frame(byte[] bgra, int width, int height, bool clamp0xFF, byte[] frame)
+        {
+            int pixelBytes = width * height * 3;
+            int expected = 8 + pixelBytes + 8;
+            if (frame == null || frame.Length != expected)
+                frame = new byte[expected];
+
+            // MS9132 BGR888 header: FF 00 00 00 00 (W>>4) (0x80 | ((W&0xF)<<4) | ((H>>8)&0xF)) (H&0xFF)
+            frame[0] = 0xFF;
+            frame[1] = 0;
+            frame[2] = 0;
+            frame[3] = 0;
+            frame[4] = 0;
+            frame[5] = (byte)((width >> 4) & 0xFF);
+            frame[6] = (byte)(0x80 | ((width & 0x0F) << 4) | ((height >> 8) & 0x0F));
+            frame[7] = (byte)(height & 0xFF);
+
+            int dst = 8;
+            int total = width * height * 4;
+            for (int si = 0; si + 3 < total; si += 4)
+            {
+                byte b = bgra[si];
+                byte g = bgra[si + 1];
+                byte r = bgra[si + 2];
+                if (clamp0xFF)
+                {
+                    if (b == 0xFF) b = 0xFE;
+                    if (g == 0xFF) g = 0xFE;
+                    if (r == 0xFF) r = 0xFE;
+                }
+                frame[dst++] = b;
+                frame[dst++] = g;
+                frame[dst++] = r;
+            }
+
+            frame[dst] = 0xFF;
+            frame[dst + 1] = 0xC0;
+            for (int i = 2; i < 8; i++) frame[dst + i] = 0;
             return frame;
         }
 

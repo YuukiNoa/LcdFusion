@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Xml.Serialization;
+using LcdFusion.Drivers;
 
 namespace LcdFusion
 {
@@ -39,6 +40,22 @@ namespace LcdFusion
         public List<OverlayData> Overlays = new List<OverlayData>();
     }
 
+    public sealed class ScreenProfileEntry
+    {
+        public string ScreenKey = "";
+        public bool Target = true;
+        public SceneData Scene = new SceneData();
+    }
+
+    public sealed class ScreenSettingEntry
+    {
+        public string ScreenKey = "";
+        public int Rotation;
+        public int Brightness = 100;
+        public string PanelKey = "";
+        public string ManualModelId = "";
+    }
+
     public sealed class ProfileData
     {
         public SceneData Valk = new SceneData();
@@ -49,7 +66,76 @@ namespace LcdFusion
         public bool TargetThermal;
         public bool ActiveValk = true;  // kept for backward compatibility with older profile files
         public int ActiveScreen = -1;   // -1 => derive from ActiveValk
+        public string ActiveScreenKey = "";
         public bool Streaming = true;   // streaming is on by default / when not present in old files
+        public List<ScreenProfileEntry> DynamicScreens = new List<ScreenProfileEntry>();
+
+        public SceneData GetScene(string screenKey)
+        {
+            if (string.Equals(screenKey, ScreenKeys.Valkyrie, StringComparison.OrdinalIgnoreCase)) return Valk;
+            if (string.Equals(screenKey, ScreenKeys.BoWei, StringComparison.OrdinalIgnoreCase)) return BoWei;
+            if (string.Equals(screenKey, ScreenKeys.Thermalright, StringComparison.OrdinalIgnoreCase)) return Thermal;
+            if (DynamicScreens != null)
+            {
+                for (int i = 0; i < DynamicScreens.Count; i++)
+                    if (string.Equals(DynamicScreens[i].ScreenKey, screenKey, StringComparison.OrdinalIgnoreCase))
+                        return DynamicScreens[i].Scene;
+            }
+            return null;
+        }
+
+        public void SetScene(string screenKey, SceneData scene, bool target)
+        {
+            if (string.Equals(screenKey, ScreenKeys.Valkyrie, StringComparison.OrdinalIgnoreCase))
+            {
+                Valk = scene ?? new SceneData();
+                TargetValk = target;
+                return;
+            }
+            if (string.Equals(screenKey, ScreenKeys.BoWei, StringComparison.OrdinalIgnoreCase))
+            {
+                BoWei = scene ?? new SceneData();
+                TargetBoWei = target;
+                return;
+            }
+            if (string.Equals(screenKey, ScreenKeys.Thermalright, StringComparison.OrdinalIgnoreCase))
+            {
+                Thermal = scene ?? new SceneData();
+                TargetThermal = target;
+                return;
+            }
+
+            if (DynamicScreens == null) DynamicScreens = new List<ScreenProfileEntry>();
+            for (int i = 0; i < DynamicScreens.Count; i++)
+            {
+                if (string.Equals(DynamicScreens[i].ScreenKey, screenKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    DynamicScreens[i].Scene = scene ?? new SceneData();
+                    DynamicScreens[i].Target = target;
+                    return;
+                }
+            }
+            DynamicScreens.Add(new ScreenProfileEntry
+            {
+                ScreenKey = screenKey,
+                Target = target,
+                Scene = scene ?? new SceneData()
+            });
+        }
+
+        public bool GetTarget(string screenKey, bool defaultValue = true)
+        {
+            if (string.Equals(screenKey, ScreenKeys.Valkyrie, StringComparison.OrdinalIgnoreCase)) return TargetValk;
+            if (string.Equals(screenKey, ScreenKeys.BoWei, StringComparison.OrdinalIgnoreCase)) return TargetBoWei;
+            if (string.Equals(screenKey, ScreenKeys.Thermalright, StringComparison.OrdinalIgnoreCase)) return TargetThermal;
+            if (DynamicScreens != null)
+            {
+                for (int i = 0; i < DynamicScreens.Count; i++)
+                    if (string.Equals(DynamicScreens[i].ScreenKey, screenKey, StringComparison.OrdinalIgnoreCase))
+                        return DynamicScreens[i].Target;
+            }
+            return defaultValue;
+        }
     }
 
     public sealed class AppSettings
@@ -70,6 +156,46 @@ namespace LcdFusion
         public int WallpaperMaxFps = 0;           // 0 = per-screen default; otherwise 10/15/20/24/30
         public int WallpaperRenderScale = 100;    // 100 / 75 / 60 / 50 (%)
         public List<int> RecentColors = new List<int>();
+        public List<ScreenSettingEntry> ScreenSettings = new List<ScreenSettingEntry>();
+
+        public ScreenSettingEntry GetOrCreateScreenSetting(string screenKey)
+        {
+            if (ScreenSettings == null) ScreenSettings = new List<ScreenSettingEntry>();
+            for (int i = 0; i < ScreenSettings.Count; i++)
+                if (string.Equals(ScreenSettings[i].ScreenKey, screenKey, StringComparison.OrdinalIgnoreCase))
+                    return ScreenSettings[i];
+            var entry = new ScreenSettingEntry { ScreenKey = screenKey };
+            ScreenSettings.Add(entry);
+            return entry;
+        }
+
+        public int GetRotation(string screenKey)
+        {
+            if (string.Equals(screenKey, ScreenKeys.Valkyrie, StringComparison.OrdinalIgnoreCase)) return ValkyrieRotation;
+            if (string.Equals(screenKey, ScreenKeys.BoWei, StringComparison.OrdinalIgnoreCase)) return BoWeiRotation;
+            if (string.Equals(screenKey, ScreenKeys.Thermalright, StringComparison.OrdinalIgnoreCase)) return ThermalrightRotation;
+            return GetOrCreateScreenSetting(screenKey).Rotation;
+        }
+
+        public void SetRotation(string screenKey, int degrees)
+        {
+            if (string.Equals(screenKey, ScreenKeys.Valkyrie, StringComparison.OrdinalIgnoreCase)) { ValkyrieRotation = degrees; return; }
+            if (string.Equals(screenKey, ScreenKeys.BoWei, StringComparison.OrdinalIgnoreCase)) { BoWeiRotation = degrees; return; }
+            if (string.Equals(screenKey, ScreenKeys.Thermalright, StringComparison.OrdinalIgnoreCase)) { ThermalrightRotation = degrees; return; }
+            GetOrCreateScreenSetting(screenKey).Rotation = degrees;
+        }
+
+        public int GetBrightness(string screenKey)
+        {
+            if (string.Equals(screenKey, ScreenKeys.BoWei, StringComparison.OrdinalIgnoreCase)) return BoWeiBrightness;
+            return GetOrCreateScreenSetting(screenKey).Brightness;
+        }
+
+        public void SetBrightness(string screenKey, int percent)
+        {
+            if (string.Equals(screenKey, ScreenKeys.BoWei, StringComparison.OrdinalIgnoreCase)) { BoWeiBrightness = percent; return; }
+            GetOrCreateScreenSetting(screenKey).Brightness = percent;
+        }
     }
 
     internal static class ProfileService
