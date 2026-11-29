@@ -455,6 +455,69 @@ namespace LcdFusion
     <Setter Property='FontSize' Value='12'/>
   </Style>
 
+  <!-- Tray menu items -->
+  <Style x:Key='TrayMenuItem' TargetType='Button'>
+    <Setter Property='Cursor' Value='Hand'/>
+    <Setter Property='FontSize' Value='13'/>
+    <Setter Property='FontWeight' Value='Normal'/>
+    <Setter Property='Foreground' Value='{StaticResource Text}'/>
+    <Setter Property='Background' Value='Transparent'/>
+    <Setter Property='BorderBrush' Value='Transparent'/>
+    <Setter Property='BorderThickness' Value='0'/>
+    <Setter Property='Padding' Value='10,8,12,8'/>
+    <Setter Property='HorizontalContentAlignment' Value='Stretch'/>
+    <Setter Property='SnapsToDevicePixels' Value='True'/>
+    <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
+    <Setter Property='Template'>
+      <Setter.Value>
+        <ControlTemplate TargetType='Button'>
+          <Border x:Name='bd' CornerRadius='6' Background='{TemplateBinding Background}'
+                  Padding='{TemplateBinding Padding}' SnapsToDevicePixels='True'>
+            <ContentPresenter HorizontalAlignment='{TemplateBinding HorizontalContentAlignment}'
+                              VerticalAlignment='Center' TextElement.Foreground='{TemplateBinding Foreground}'/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property='IsMouseOver' Value='True'>
+              <Setter TargetName='bd' Property='Background' Value='{StaticResource Hover}'/>
+            </Trigger>
+            <Trigger Property='IsKeyboardFocused' Value='True'>
+              <Setter TargetName='bd' Property='Background' Value='{StaticResource Hover}'/>
+            </Trigger>
+            <Trigger Property='IsPressed' Value='True'>
+              <Setter TargetName='bd' Property='Background' Value='{StaticResource Surface2}'/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <Style x:Key='TrayMenuItemDanger' TargetType='Button' BasedOn='{StaticResource TrayMenuItem}'>
+    <Setter Property='Foreground' Value='{StaticResource Red}'/>
+    <Setter Property='Template'>
+      <Setter.Value>
+        <ControlTemplate TargetType='Button'>
+          <Border x:Name='bd' CornerRadius='6' Background='{TemplateBinding Background}'
+                  Padding='{TemplateBinding Padding}' SnapsToDevicePixels='True'>
+            <ContentPresenter HorizontalAlignment='{TemplateBinding HorizontalContentAlignment}'
+                              VerticalAlignment='Center' TextElement.Foreground='{TemplateBinding Foreground}'/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property='IsMouseOver' Value='True'>
+              <Setter TargetName='bd' Property='Background' Value='#3A2030'/>
+            </Trigger>
+            <Trigger Property='IsKeyboardFocused' Value='True'>
+              <Setter TargetName='bd' Property='Background' Value='#3A2030'/>
+            </Trigger>
+            <Trigger Property='IsPressed' Value='True'>
+              <Setter TargetName='bd' Property='Background' Value='#4A263C'/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
 </ResourceDictionary>";
     }
 }
