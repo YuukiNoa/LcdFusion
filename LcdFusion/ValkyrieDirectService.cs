@@ -273,9 +273,11 @@ namespace LcdFusion
 
                 // Full HID init must complete before the first bulk frame. The handle stays
                 // open for the lifetime of the stream so we can interleave the b5 00 32 refresh.
+                AppLogger.Info("Valkyrie", string.Format("StreamLoop starting (panelMode={0}, initial={1}x{2})", _panelMode, activeW, activeH));
                 hid = global::ValkyrieHidInitializer.Open();
                 string serial;
                 global::ValkyrieHidInitializer.RunInit(hid, autoDetect, ref activeW, ref activeH, ref activeVic, out serial, 0x22);
+                AppLogger.Info("Valkyrie", string.Format("HID init OK ({0}x{1} vic=0x{2:X2} sn='{3}')", activeW, activeH, activeVic, serial ?? ""));
 
                 // If auto-detection discovered a different panel resolution during init, update immediately.
                 ApplyDetectedPanel(activeW, activeH, activeVic, serial);
@@ -352,6 +354,7 @@ namespace LcdFusion
             catch (Exception ex)
             {
                 string message = FormatStreamException(ex);
+                AppLogger.Error("Valkyrie", "StreamLoop error: " + message, ex);
                 lock (Sync)
                 {
                     _streamError = message;

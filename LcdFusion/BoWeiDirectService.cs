@@ -240,6 +240,7 @@ namespace LcdFusion
                 if (string.IsNullOrEmpty(path))
                     throw new InvalidOperationException("BoWei device not found (374A:A005).");
 
+                AppLogger.Info("BoWei", "StreamLoop starting, opening WinUSB device");
                 hFile = CreateFileW(path, GenericRead | GenericWrite, FileShareRead | FileShareWrite,
                                     IntPtr.Zero, OpenExisting, FileFlagOverlapped, IntPtr.Zero);
                 if (hFile == IntPtr.Zero || hFile == new IntPtr(-1))
@@ -255,6 +256,7 @@ namespace LcdFusion
                 byte[] readBuf = new byte[512];
                 ResetAndDrainPipes(hWinUsb, readBuf);
                 int smemLen = Negotiate(hWinUsb, readBuf);
+                AppLogger.Info("BoWei", string.Format("WinUSB negotiate OK ({0}x{1} smem={2} sn='{3}')", _width, _height, smemLen, _detectedSerial ?? ""));
 
                 byte[] startFrameCmd = new byte[10];
                 startFrameCmd[0] = (byte)(CmdStartFrame & 0xFF);
@@ -370,6 +372,7 @@ namespace LcdFusion
             }
             catch (Exception ex)
             {
+                AppLogger.Error("BoWei", "StreamLoop error", ex);
                 lock (Sync) { _streamError = ex.Message; }
                 FrameSent.Set();
             }

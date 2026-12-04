@@ -193,6 +193,7 @@ namespace LcdFusion
         private byte[] _valkBgraBuf;
         private byte[] _boweiBgraBuf;
         private bool _dirtyValk = true, _dirtyBoWei = true, _dirtyThermal = true, _dirtyPreview = true;
+        private bool _valkNeedsRetry, _boweiNeedsRetry, _thermalNeedsRetry;
 
         private string _valkError, _boweiError, _thermalError;
         private string _valkWpeError, _boweiWpeError, _thermalWpeError;
@@ -381,7 +382,10 @@ namespace LcdFusion
                 bool changed = !string.Equals(_wallpaperGpuKey, norm, StringComparison.OrdinalIgnoreCase);
                 _wallpaperGpuKey = norm;
                 _wallpaperGpu = resolved;
-                if (changed) _reloadWallpapersRequested = true;
+                bool hasActiveWallpaper = _valk.Source is WallpaperFrameSource
+                    || _bowei.Source is WallpaperFrameSource
+                    || _thermal.Source is WallpaperFrameSource;
+                if (changed && hasActiveWallpaper) _reloadWallpapersRequested = true;
             }
         }
 
@@ -922,21 +926,38 @@ namespace LcdFusion
                         }
                         Dictionary<string, object> typedProps = WallpaperCatalog.ConvertPropsToTypedMap(propStrings, entry.Properties);
                         Dictionary<string, object> gpuPayload = SnapshotWallpaperGpuPayload();
+                        AppLogger.Info("Engine", string.Format(
+                            "ApplyScene[{0}]: Loading Wallpaper type='{1}' dir='{2}' size={3}x{4} fps={5} fit={6} renderer='{7}'",
+                            screen, entry.Type ?? "scene", entry.Directory, rw, rh, fps, (FitMode)d.Fit, rendererExe));
                         source = new WallpaperFrameSource(screen, rendererExe, entry.Directory, ResolvedWallpaperAssetsDir(), rw, rh, fps, typedProps, gpuPayload);
                         mediaName = entry.DisplayTitle;
                         wallpaperType = entry.Type ?? "scene";
                     }
                     else
                     {
+                        AppLogger.Warn("Engine", string.Format(
+                            "ApplyScene[{0}]: Downgrading Wallpaper to None (entryNull={1}, rendererExe='{2}', dir='{3}')",
+                            screen, entry == null, rendererExe ?? "", d.MediaPath ?? ""));
                         bg = BackgroundKind.None;
                     }
                 }
                 else if (bg == BackgroundKind.Image || bg == BackgroundKind.Gif || bg == BackgroundKind.Wallpaper)
                 {
+                    AppLogger.Warn("Engine", string.Format(
+                        "ApplyScene[{0}]: Downgrading {1} to None (mediaPath='{2}', dirExists={3}, fileExists={4})",
+                        screen, bg, d.MediaPath ?? "",
+                        !string.IsNullOrEmpty(d.MediaPath) && Directory.Exists(d.MediaPath),
+                        !string.IsNullOrEmpty(d.MediaPath) && File.Exists(d.MediaPath)));
                     bg = BackgroundKind.None;
                 }
             }
-            catch { bg = BackgroundKind.None; source = null; data = null; }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Engine", string.Format(
+                    "ApplyScene[{0}]: Exception while loading {1} ('{2}'), downgrading to None",
+                    screen, bg, d.MediaPath ?? ""), ex);
+                bg = BackgroundKind.None; source = null; data = null;
+            }
 
             SensorReading snapSensors = null;
             lock (_lock)
@@ -1171,28 +1192,35 @@ namespace LcdFusion
 
                     if (streaming)
                     {
+                        const long failedPushRetryMs = 1500;
                         bool valkHasNew = valkWpe == null || valkWpe.HasPendingFrame || valkWpe.LastFrameSequence != _lastStreamedSeq[0];
-                        if (tv && !IsWaitingForWallpaperFirstFrame(ScreenId.Valkyrie, valkWpe, now) && (_dirtyValk || (ShouldRefresh(now, lastValk, valkInterval) && valkHasNew)))
+                        bool valkRetryDue = _valkNeedsRetry && (now - lastValk >= failedPushRetryMs);
+                        if (tv && !IsWaitingForWallpaperFirstFrame(ScreenId.Valkyrie, valkWpe, now) && (_dirtyValk || valkRetryDue || (ShouldRefresh(now, lastValk, valkInterval) && valkHasNew)))
                         {
-                            PushValkyrie();
+                            bool ok = PushValkyrie();
                             lastValk = now;
                             _dirtyValk = false;
+                            _valkNeedsRetry = !ok;
                             if (valkWpe != null) _lastStreamedSeq[0] = valkWpe.LastFrameSequence;
                         }
                         bool boweiHasNew = boweiWpe == null || boweiWpe.HasPendingFrame || boweiWpe.LastFrameSequence != _lastStreamedSeq[1];
-                        if (tb && !IsWaitingForWallpaperFirstFrame(ScreenId.BoWei, boweiWpe, now) && (_dirtyBoWei || (ShouldRefresh(now, lastBoWei, boweiInterval) && boweiHasNew)))
+                        bool boweiRetryDue = _boweiNeedsRetry && (now - lastBoWei >= failedPushRetryMs);
+                        if (tb && !IsWaitingForWallpaperFirstFrame(ScreenId.BoWei, boweiWpe, now) && (_dirtyBoWei || boweiRetryDue || (ShouldRefresh(now, lastBoWei, boweiInterval) && boweiHasNew)))
                         {
-                            PushBoWei();
+                            bool ok = PushBoWei();
                             lastBoWei = now;
                             _dirtyBoWei = false;
+                            _boweiNeedsRetry = !ok;
                             if (boweiWpe != null) _lastStreamedSeq[1] = boweiWpe.LastFrameSequence;
                         }
                         bool thermalHasNew = thermalWpe == null || thermalWpe.HasPendingFrame || thermalWpe.LastFrameSequence != _lastStreamedSeq[2];
-                        if (tt && !IsWaitingForWallpaperFirstFrame(ScreenId.Thermalright, thermalWpe, now) && (_dirtyThermal || (ShouldRefresh(now, lastThermal, thermalInterval) && thermalHasNew)))
+                        bool thermalRetryDue = _thermalNeedsRetry && (now - lastThermal >= failedPushRetryMs);
+                        if (tt && !IsWaitingForWallpaperFirstFrame(ScreenId.Thermalright, thermalWpe, now) && (_dirtyThermal || thermalRetryDue || (ShouldRefresh(now, lastThermal, thermalInterval) && thermalHasNew)))
                         {
-                            PushThermalright();
+                            bool ok = PushThermalright();
                             lastThermal = now;
                             _dirtyThermal = false;
+                            _thermalNeedsRetry = !ok;
                             if (thermalWpe != null) _lastStreamedSeq[2] = thermalWpe.LastFrameSequence;
                         }
                     }
@@ -1266,6 +1294,7 @@ namespace LcdFusion
 
         private void ApplyDisplayOffTransition(ScreenOffBehavior fromMode, ScreenOffBehavior toMode)
         {
+            AppLogger.Info("Power", string.Format("ApplyDisplayOffTransition {0} -> {1}", fromMode, toMode));
             if (toMode == ScreenOffBehavior.Pause)
             {
                 // Pause: close wallpaper renderer processes (0% GPU/VRAM) while keeping USB hardware
@@ -1505,7 +1534,7 @@ namespace LcdFusion
             return intervalMs != int.MaxValue && now - last >= intervalMs;
         }
 
-        private void PushValkyrie()
+        private bool PushValkyrie()
         {
             try
             {
@@ -1519,12 +1548,13 @@ namespace LcdFusion
                     ApplyHardwareRotation(bmp, rot);
                     DirectSendResult result = ValkyrieDirectService.ShowBgra(BgraFromBitmap(bmp, ref _valkBgraBuf), wireW, wireH);
                     RecordScreenStatus(ScreenId.Valkyrie, result.Success ? null : "Valkyrie: " + result.Message);
+                    return result.Success;
                 }
             }
-            catch (Exception ex) { RecordScreenStatus(ScreenId.Valkyrie, "Valkyrie: " + ex.Message); }
+            catch (Exception ex) { RecordScreenStatus(ScreenId.Valkyrie, "Valkyrie: " + ex.Message); return false; }
         }
 
-        private void PushBoWei()
+        private bool PushBoWei()
         {
             try
             {
@@ -1538,12 +1568,13 @@ namespace LcdFusion
                     ApplyHardwareRotation(bmp, rot);
                     DirectSendResult result = BoWeiDirectService.ShowBgra(BgraFromBitmap(bmp, ref _boweiBgraBuf), wireW, wireH);
                     RecordScreenStatus(ScreenId.BoWei, result.Success ? null : "BoWei: " + result.Message);
+                    return result.Success;
                 }
             }
-            catch (Exception ex) { RecordScreenStatus(ScreenId.BoWei, "BoWei: " + ex.Message); }
+            catch (Exception ex) { RecordScreenStatus(ScreenId.BoWei, "BoWei: " + ex.Message); return false; }
         }
 
-        private void PushThermalright()
+        private bool PushThermalright()
         {
             try
             {
@@ -1557,21 +1588,30 @@ namespace LcdFusion
                     ApplyHardwareRotation(bmp, rot);
                     DirectSendResult result = ThermalrightDirectService.ShowBitmap(bmp);
                     RecordScreenStatus(ScreenId.Thermalright, result.Success ? null : "Thermalright: " + result.Message);
+                    return result.Success;
                 }
             }
-            catch (Exception ex) { RecordScreenStatus(ScreenId.Thermalright, "Thermalright: " + ex.Message); }
+            catch (Exception ex) { RecordScreenStatus(ScreenId.Thermalright, "Thermalright: " + ex.Message); return false; }
         }
 
         private void RecordScreenStatus(ScreenId screen, string error)
         {
+            string prev;
             lock (_lock)
             {
                 switch (screen)
                 {
-                    case ScreenId.BoWei: _boweiError = error; break;
-                    case ScreenId.Thermalright: _thermalError = error; break;
-                    default: _valkError = error; break;
+                    case ScreenId.BoWei: prev = _boweiError; _boweiError = error; break;
+                    case ScreenId.Thermalright: prev = _thermalError; _thermalError = error; break;
+                    default: prev = _valkError; _valkError = error; break;
                 }
+            }
+            if (!string.Equals(prev, error, StringComparison.Ordinal))
+            {
+                if (string.IsNullOrEmpty(error))
+                    AppLogger.Info("Hardware", "Screen[" + screen + "] stream status OK");
+                else
+                    AppLogger.Warn("Hardware", "Screen[" + screen + "] stream error: " + error);
             }
             PublishCombinedStatus();
         }
@@ -1605,7 +1645,13 @@ namespace LcdFusion
                 }
             }
 
-            if (changed) PublishCombinedStatus();
+            if (changed)
+            {
+                AppLogger.Info("Wallpaper", string.Format(
+                    "SyncWallpaperErrors changed: Valk='{0}' BoWei='{1}' Thermal='{2}'",
+                    nextValk ?? "", nextBoWei ?? "", nextThermal ?? ""));
+                PublishCombinedStatus();
+            }
         }
 
         private void PublishCombinedStatus()

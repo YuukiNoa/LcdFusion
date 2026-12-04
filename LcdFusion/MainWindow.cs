@@ -169,6 +169,25 @@ namespace LcdFusion
             _availableGpus = GpuCatalog.EnumerateGpus();
             _autoStart = AutoStartService.IsEnabled();
 
+            AppLogger.Info("Startup", string.Format(
+                "Settings loaded: profile='{0}' gpu='{1}' screenOff='{2}' maxFps={3} scale={4}% valkPanel='{5}' lastValkPanel='{6}' autoStart={7} gpus={8}",
+                _currentProfile,
+                _wallpaperGpuKey,
+                _screenOffBehavior,
+                _wallpaperMaxFps,
+                _wallpaperRenderScale,
+                _valkPanelMode,
+                _lastDetectedValkPanel,
+                _autoStart,
+                _availableGpus.Count));
+            for (int i = 0; i < _availableGpus.Count; i++)
+            {
+                GpuAdapterInfo g = _availableGpus[i];
+                AppLogger.Info("Startup", string.Format(
+                    "  GPU[{0}]: key={1} name='{2}' hasLuid={3} luid={4}:{5} vramMB={6}",
+                    i, g.Key, g.Name, g.HasLuid, g.LuidHigh, g.LuidLow, g.DedicatedVramBytes / (1024L * 1024L)));
+            }
+
             ValkyrieDirectService.ConfigurePanel(_valkPanelMode, _lastDetectedValkPanel);
             BoWeiDirectService.SetBrightness(_boweiBrightness);
             if (ValkyrieDirectService.IsAutoMode && !VendorService.IsMythCoolRunning())
@@ -205,12 +224,21 @@ namespace LcdFusion
 
             // Prefer the last selected profile on startup; fall back to the last session for older installs.
             ProfileData startupProfile = string.IsNullOrEmpty(_currentProfile) ? null : ProfileService.Load(_currentProfile);
+            string profileSource = startupProfile != null ? ("profile:" + _currentProfile) : "none";
             if (startupProfile == null)
             {
                 _currentProfile = "";
                 startupProfile = ProfileService.LoadLast();
+                if (startupProfile != null) profileSource = "last-session.xml";
             }
             bool autoStream = startupProfile == null || startupProfile.Streaming;
+            AppLogger.Info("Startup", string.Format(
+                "Startup profile source={0} autoStream={1} targets=(Valk={2}, BoWei={3}, Thermal={4})",
+                profileSource,
+                autoStream,
+                startupProfile != null ? startupProfile.TargetValk : true,
+                startupProfile != null ? startupProfile.TargetBoWei : false,
+                startupProfile != null ? startupProfile.TargetThermal : false));
             if (startupProfile != null)
             {
                 _engine.Apply(startupProfile);
@@ -232,16 +260,17 @@ namespace LcdFusion
             _engine.StatusChanged = OnEngineStatus;
             _engine.SetTargets(_tgtValk, _tgtBoWei, _tgtThermal);
             _engine.SetPreviewTarget(_activeScreen);
-            _engine.Start();
             RebuildEditor();
             UpdatePreviewPanelState();
             ApplyPreviewAspect();
             MarkProfileClean();
             SetStreaming(autoStream);
+            _engine.Start();
 
             ValkyrieDirectService.PanelChanged += OnHardwarePanelChanged;
             BoWeiDirectService.PanelChanged += OnHardwarePanelChanged;
             Loc.Changed += OnLanguageChanged;
+            try { SystemEvents.SessionSwitch += OnSessionSwitch; } catch { }
             _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
             _timer.Tick += OnStatusTimerTick;
             _timer.Start();
@@ -256,8 +285,17 @@ namespace LcdFusion
             Loaded += OnWindowLoaded;
         }
 
+        private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+        {
+            AppLogger.Info("Session", "SessionSwitch reason=" + e.Reason + " " + AppLogger.DescribeSessionContext());
+        }
+
         private void OnHardwarePanelChanged()
         {
+            AppLogger.Info("Hardware", string.Format(
+                "OnHardwarePanelChanged: Valk={0}x{1} BoWei={2}x{3}",
+                ValkyrieDirectService.Width, ValkyrieDirectService.Height,
+                BoWeiDirectService.Width, BoWeiDirectService.Height));
             Dispatcher.BeginInvoke(new Action(delegate
             {
                 if (ValkyrieDirectService.IsAutoMode)
@@ -634,8 +672,13 @@ namespace LcdFusion
         {
             if (_profileCombo.SelectedItem == null) return;
             string name = _profileCombo.SelectedItem.ToString();
+            AppLogger.Info("Profile", "=== User clicked LoadSelectedProfile: '" + name + "' " + AppLogger.DescribeSessionContext() + " ===");
             ProfileData p = ProfileService.Load(name);
-            if (p == null) return;
+            if (p == null)
+            {
+                AppLogger.Warn("Profile", "ProfileService.Load returned null for '" + name + "'");
+                return;
+            }
             ApplyProfile(p);
             _currentProfile = name;
             MarkProfileClean();
@@ -1441,6 +1484,7 @@ namespace LcdFusion
                             int dataLen = Marshal.ReadInt32(lParam, 16);
                             int displayState = dataLen >= 4 ? Marshal.ReadInt32(lParam, 20) : Marshal.ReadByte(lParam, 20);
                             // 0 = Display Off, 1 = Display On, 2 = Display Dimmed
+                            AppLogger.Info("Power", "GUID_CONSOLE_DISPLAY_STATE=" + displayState + " (" + AppLogger.DescribeSessionContext() + ")");
                             _engine.SetDisplayOff(displayState == 0);
                         }
                     }
@@ -1448,10 +1492,12 @@ namespace LcdFusion
                 }
                 else if (wp == PBT_APMSUSPEND)
                 {
+                    AppLogger.Info("Power", "PBT_APMSUSPEND");
                     _engine.SetDisplayOff(true);
                 }
                 else if (wp == PBT_APMRESUMESUSPEND)
                 {
+                    AppLogger.Info("Power", "PBT_APMRESUMESUSPEND");
                     _engine.SetDisplayOff(false);
                 }
             }
@@ -2856,6 +2902,7 @@ namespace LcdFusion
         private void SetStreaming(bool on)
         {
             if (on && !_tgtValk && !_tgtBoWei && !_tgtThermal) on = false;
+            AppLogger.Info("Stream", string.Format("SetStreaming({0}) targets=(Valk={1}, BoWei={2}, Thermal={3})", on, _tgtValk, _tgtBoWei, _tgtThermal));
             if (on)
             {
                 _engine.SetTargets(_tgtValk, _tgtBoWei, _tgtThermal);
@@ -3871,6 +3918,8 @@ namespace LcdFusion
             ValkyrieDirectService.PanelChanged -= OnHardwarePanelChanged;
             BoWeiDirectService.PanelChanged -= OnHardwarePanelChanged;
             Loc.Changed -= OnLanguageChanged;
+            try { SystemEvents.SessionSwitch -= OnSessionSwitch; } catch { }
+            AppLogger.Info("Shutdown", "MainWindow OnClosed");
             _timer.Stop();
             SetRenderingHooked(false);
             _engine.Shutdown();

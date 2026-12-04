@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using System.Xml.Serialization;
 using LcdFusion;
@@ -44,6 +45,9 @@ namespace LcdFusion.Tests
             Run("UsbAigo_ByteStuffingAndJpegChunks", TestUsbAigo);
             Run("ProfileService_LegacyXmlBackwardCompat", TestProfileBackwardCompat);
             Run("MfH264Encoder_WindowsMediaFoundationSmokeTest", TestMfH264Smoke);
+            Run("ContentEngine_SetWallpaperGpuNoSpuriousReloadBeforeLoad", TestStartupGpuChangeNoSpuriousReload);
+            Run("WallpaperFrameSource_TransientErrorsRetryable", TestWallpaperErrorRecoveryClassification);
+            Run("WallpaperFrameSource_BlackFrameSampling", TestBgraBlackFrameSampling);
 
             Console.WriteLine();
             Console.WriteLine("TOTAL: {0} passed, {1} failed", _passed, _failed);
@@ -326,6 +330,53 @@ namespace LcdFusion.Tests
                 bool hasStartCode = (annexB[0] == 0 && annexB[1] == 0 && ((annexB[2] == 0 && annexB[3] == 1) || annexB[2] == 1));
                 Assert(hasStartCode, "MF H.264 output missing Annex B start code");
             }
+        }
+
+        private static void TestStartupGpuChangeNoSpuriousReload()
+        {
+            var engine = new ContentEngine();
+            var fakeGpus = new List<GpuAdapterInfo>
+            {
+                new GpuAdapterInfo { Key = "pci:10DE:2704:0", Name = "RTX 4080", VendorId = 0x10DE, DeviceId = 0x2704, Ordinal = 0, HasLuid = true, LuidHigh = 0, LuidLow = 12345 }
+            };
+            engine.SetWallpaperGpu("pci:10DE:2704:0", fakeGpus);
+            FieldInfo f = typeof(ContentEngine).GetField("_reloadWallpapersRequested", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert(f != null, "_reloadWallpapersRequested field missing");
+            bool reloadRequested = (bool)f.GetValue(engine);
+            Assert(!reloadRequested, "SetWallpaperGpu must NOT request wallpaper reload when no wallpaper is loaded yet");
+        }
+
+        private static void TestWallpaperErrorRecoveryClassification()
+        {
+            MethodInfo m = typeof(WallpaperFrameSource).GetMethod("IsNonRecoverableErrorCode", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert(m != null, "IsNonRecoverableErrorCode method missing");
+
+            Func<string, bool> isFatal = code => (bool)m.Invoke(null, new object[] { code });
+            Assert(isFatal("UNSUPPORTED_TYPE"), "UNSUPPORTED_TYPE should be non-recoverable");
+            Assert(isFatal("WEBVIEW2_NOT_FOUND"), "WEBVIEW2_NOT_FOUND should be non-recoverable");
+            Assert(!isFatal("WEBVIEW2_INIT_FAILED"), "WEBVIEW2_INIT_FAILED should be retryable");
+            Assert(!isFatal("VULKAN_INIT_FAILED"), "VULKAN_INIT_FAILED should be retryable");
+            Assert(!isFatal("LOAD_FAILED"), "LOAD_FAILED should be retryable");
+            Assert(!isFatal("VIDEO_OPEN_FAILED"), "VIDEO_OPEN_FAILED should be retryable");
+            Assert(!isFatal("SHM_OPEN_FAILED"), "SHM_OPEN_FAILED should be retryable");
+        }
+
+        private static void TestBgraBlackFrameSampling()
+        {
+            MethodInfo m = typeof(WallpaperFrameSource).GetMethod("SampleBgraBlackCheck", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert(m != null, "SampleBgraBlackCheck method missing");
+
+            byte[] black = new byte[64 * 64 * 4];
+            for (int i = 3; i < black.Length; i += 4) black[i] = 255;
+            object[] args1 = { black, 64, 64, 64 * 4, 0, 0 };
+            bool isBlack1 = (bool)m.Invoke(null, args1);
+            Assert(isBlack1 && (int)args1[4] == 0 && (int)args1[5] == 0, "Pure black buffer should be detected as black");
+
+            byte[] bright = new byte[64 * 64 * 4];
+            for (int i = 0; i < bright.Length; i += 4) { bright[i] = 200; bright[i + 1] = 150; bright[i + 2] = 100; bright[i + 3] = 255; }
+            object[] args2 = { bright, 64, 64, 64 * 4, 0, 0 };
+            bool isBlack2 = (bool)m.Invoke(null, args2);
+            Assert(!isBlack2 && (int)args2[4] == 200 && (int)args2[5] > 100, "Bright buffer should be detected as non-black");
         }
     }
 }
