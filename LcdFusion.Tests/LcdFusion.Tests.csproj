@@ -11,6 +11,10 @@
 
   <ItemGroup>
     <ProjectReference Include="..\LcdFusion\LcdFusion.csproj" />
+    <Reference Include="PresentationCore" />
+    <Reference Include="PresentationFramework" />
+    <Reference Include="WindowsBase" />
+    <Reference Include="System.Xaml" />
     <Reference Include="System.Drawing" />
     <Reference Include="System.Xml" />
   </ItemGroup>

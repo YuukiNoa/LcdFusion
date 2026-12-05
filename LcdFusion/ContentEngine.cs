@@ -11,7 +11,7 @@ using System.Threading;
 
 namespace LcdFusion
 {
-    internal enum BackgroundKind { None, Color, Image, Gif, Wallpaper }
+    internal enum BackgroundKind { None, Color, Image, Gif, Wallpaper, Dashboard }
     internal enum OverlayKind { Text, CpuTemp, GpuTemp, CpuLoad, GpuLoad, Clock, Date, CpuClock, GpuClock, CpuPower, GpuPower, GpuVram, RamLoad, GpuFan, CpuCores }
     internal enum FitMode { Fit, Fill, Stretch }
     internal enum ScreenOffBehavior { RunNormally, Pause, Stop }
@@ -52,7 +52,10 @@ namespace LcdFusion
         public double ScaleY = 1.0; // independent vertical stretch factor (used in FitMode.Stretch)
         public double PanX;        // fraction of width
         public double PanY;        // fraction of height
-        public FitMode Fit = FitMode.Fit;
+        public FitMode Fit = FitMode.Fill;
+        public string DashboardId = DashboardRenderer.DefaultId;
+        public Color AccentColor = Color.FromArgb(94, 139, 255);
+        public bool RoundMask;
         public readonly List<Overlay> Overlays = new List<Overlay>();
 
         public bool HasTransformableMedia()
@@ -68,6 +71,7 @@ namespace LcdFusion
 
         public bool NeedsSensorData()
         {
+            if (Background == BackgroundKind.Dashboard) return true;
             if (IsWebWallpaper()) return true;
             foreach (Overlay o in Overlays)
                 if (IsSensorOverlay(o.Kind)) return true;
@@ -99,6 +103,7 @@ namespace LcdFusion
         private int RefreshIntervalMs(int dynamicIntervalMs)
         {
             if (Background == BackgroundKind.Gif || Background == BackgroundKind.Wallpaper) return dynamicIntervalMs;
+            if (Background == BackgroundKind.Dashboard) return 1500;
             bool hasDate = false;
             foreach (Overlay o in Overlays)
             {
@@ -207,33 +212,20 @@ namespace LcdFusion
             _boweiRotation = NormalizeRotationSetting(boweiRotation, false);
             _thermalRotation = NormalizeRotationSetting(thermalRotation, false);
 
-            // Default each screen to a simple live dashboard sized to its canvas aspect ratio.
-            int vw, vh;
-            CanvasSize(ScreenId.Valkyrie, out vw, out vh);
-            if (vw > vh * 2)
-            {
-                _valk.Overlays.Add(new Overlay { Kind = OverlayKind.CpuTemp, X = 0.22, Y = 0.50, Size = 0.36 });
-                _valk.Overlays.Add(new Overlay { Kind = OverlayKind.GpuTemp, X = 0.52, Y = 0.50, Size = 0.36 });
-                _valk.Overlays.Add(new Overlay { Kind = OverlayKind.Clock, X = 0.82, Y = 0.50, Size = 0.30, ShowLabel = false });
-            }
-            else if (vh > vw)
-            {
-                _valk.Overlays.Add(new Overlay { Kind = OverlayKind.CpuTemp, X = 0.5, Y = 0.25, Size = 0.09 });
-                _valk.Overlays.Add(new Overlay { Kind = OverlayKind.GpuTemp, X = 0.5, Y = 0.50, Size = 0.09 });
-                _valk.Overlays.Add(new Overlay { Kind = OverlayKind.Clock, X = 0.5, Y = 0.75, Size = 0.07, ShowLabel = false });
-            }
-            else
-            {
-                _valk.Overlays.Add(new Overlay { Kind = OverlayKind.CpuTemp, X = 0.5, Y = 0.30, Size = 0.26 });
-                _valk.Overlays.Add(new Overlay { Kind = OverlayKind.GpuTemp, X = 0.5, Y = 0.70, Size = 0.26 });
-            }
+            // Default each screen to the built-in adaptive Glacier Ring dashboard.
+            InitDefaultScene(_valk);
+            InitDefaultScene(_bowei);
+            InitDefaultScene(_thermal);
+        }
 
-            _bowei.Overlays.Add(new Overlay { Kind = OverlayKind.CpuTemp, X = 0.5, Y = 0.32, Size = 0.18 });
-            _bowei.Overlays.Add(new Overlay { Kind = OverlayKind.GpuTemp, X = 0.5, Y = 0.68, Size = 0.18 });
-
-            _thermal.Overlays.Add(new Overlay { Kind = OverlayKind.CpuTemp, X = 0.20, Y = 0.5, Size = 0.5 });
-            _thermal.Overlays.Add(new Overlay { Kind = OverlayKind.GpuTemp, X = 0.52, Y = 0.5, Size = 0.5 });
-            _thermal.Overlays.Add(new Overlay { Kind = OverlayKind.Clock, X = 0.83, Y = 0.5, Size = 0.42, ShowLabel = false });
+        private static void InitDefaultScene(LcdScene scene)
+        {
+            scene.Background = BackgroundKind.Dashboard;
+            scene.DashboardId = DashboardRenderer.DefaultId;
+            scene.AccentColor = Color.FromArgb(94, 139, 255);
+            scene.BgColor = Color.FromArgb(11, 13, 18);
+            scene.Fit = FitMode.Fill;
+            scene.Overlays.Clear();
         }
 
         private static int NormalizeRotationSetting(int degrees, bool allowAuto)
@@ -343,6 +335,7 @@ namespace LcdFusion
                 _valk.DisposeSources();
                 _bowei.DisposeSources();
                 _thermal.DisposeSources();
+                DisposeDynamicSourcesLocked();
                 DrainPendingDisposeLocked();
             }
         }
@@ -384,7 +377,8 @@ namespace LcdFusion
                 _wallpaperGpu = resolved;
                 bool hasActiveWallpaper = _valk.Source is WallpaperFrameSource
                     || _bowei.Source is WallpaperFrameSource
-                    || _thermal.Source is WallpaperFrameSource;
+                    || _thermal.Source is WallpaperFrameSource
+                    || HasActiveDynamicWallpaperLocked();
                 if (changed && hasActiveWallpaper) _reloadWallpapersRequested = true;
             }
         }
@@ -426,6 +420,7 @@ namespace LcdFusion
                 _dirtyBoWei = true;
                 _dirtyThermal = true;
                 _dirtyPreview = true;
+                MarkAllDynamicAndPreviewsDirtyLocked();
             }
         }
 
@@ -569,7 +564,7 @@ namespace LcdFusion
             }
         }
 
-        public void LoadImage(ScreenId screen, string path)
+        public bool LoadImage(ScreenId screen, string path)
         {
             try
             {
@@ -590,11 +585,12 @@ namespace LcdFusion
                     scene.Scale = 1.0; scene.ScaleX = 1.0; scene.ScaleY = 1.0; scene.PanX = 0; scene.PanY = 0; scene.Rotation = 0; scene.FlipH = false;
                     MarkDirty(screen);
                 }
+                return true;
             }
-            catch (Exception ex) { Report(false, Loc.T("err.image") + ex.Message); }
+            catch (Exception ex) { Report(false, Loc.T("err.image") + ex.Message); return false; }
         }
 
-        public void LoadGif(ScreenId screen, string path)
+        public bool LoadGif(ScreenId screen, string path)
         {
             try
             {
@@ -613,8 +609,9 @@ namespace LcdFusion
                     scene.Scale = 1.0; scene.ScaleX = 1.0; scene.ScaleY = 1.0; scene.PanX = 0; scene.PanY = 0; scene.Rotation = 0; scene.FlipH = false;
                     MarkDirty(screen);
                 }
+                return true;
             }
-            catch (Exception ex) { Report(false, Loc.T("err.gif") + ex.Message); }
+            catch (Exception ex) { Report(false, Loc.T("err.gif") + ex.Message); return false; }
         }
 
         public bool LoadWallpaper(ScreenId screen, string wallpaperDir, Dictionary<string, string> initialProps = null)
@@ -722,7 +719,7 @@ namespace LcdFusion
             lock (_lock)
             {
                 LcdScene scene = Scene(screen);
-                if (kind == BackgroundKind.None || kind == BackgroundKind.Color)
+                if (kind == BackgroundKind.None || kind == BackgroundKind.Color || kind == BackgroundKind.Dashboard)
                 {
                     ReplaceSourceLocked(scene, null);
                     scene.MediaBytes = null; scene.MediaName = ""; scene.MediaPath = ""; scene.WallpaperType = "";
@@ -763,7 +760,11 @@ namespace LcdFusion
             lock (_lock)
             {
                 _previewEnabled = enabled;
-                if (enabled) _dirtyPreview = true;
+                if (enabled)
+                {
+                    _dirtyPreview = true;
+                    MarkAllPreviewSlotsDirtyLocked();
+                }
             }
             if (enabled) _sensorWake.Set();
         }
@@ -866,7 +867,10 @@ namespace LcdFusion
                 ScaleY = s.ScaleY,
                 PanX = s.PanX,
                 PanY = s.PanY,
-                Fit = (int)s.Fit
+                Fit = (int)s.Fit,
+                DashboardId = s.DashboardId ?? DashboardRenderer.DefaultId,
+                AccentColorArgb = s.AccentColor.ToArgb(),
+                RoundMask = s.RoundMask
             };
             foreach (KeyValuePair<string, string> kv in s.WallpaperProps)
                 d.WallpaperProps.Add(new WallpaperPropEntry { Key = kv.Key, Value = kv.Value ?? "" });
@@ -975,7 +979,7 @@ namespace LcdFusion
                     foreach (WallpaperPropEntry pe in d.WallpaperProps)
                         if (pe != null && !string.IsNullOrEmpty(pe.Key)) s.WallpaperProps[pe.Key] = pe.Value ?? "";
                 }
-                s.BgColor = Color.FromArgb(d.BgColorArgb);
+                s.BgColor = Color.FromArgb(d.BgColorArgb == 0 ? Color.FromArgb(11, 13, 18).ToArgb() : d.BgColorArgb);
                 s.Rotation = d.Rotation;
                 s.FlipH = d.FlipH;
                 s.Scale = d.Scale <= 0 ? 1.0 : d.Scale;
@@ -983,7 +987,10 @@ namespace LcdFusion
                 s.ScaleY = d.ScaleY <= 0 ? 1.0 : d.ScaleY;
                 s.PanX = d.PanX;
                 s.PanY = d.PanY;
-                s.Fit = Enum.IsDefined(typeof(FitMode), d.Fit) ? (FitMode)d.Fit : FitMode.Fit;
+                s.Fit = Enum.IsDefined(typeof(FitMode), d.Fit) ? (FitMode)d.Fit : FitMode.Fill;
+                s.DashboardId = DashboardRenderer.NormalizeId(d.DashboardId);
+                s.AccentColor = d.AccentColorArgb == 0 ? Color.FromArgb(94, 139, 255) : Color.FromArgb(d.AccentColorArgb);
+                s.RoundMask = d.RoundMask;
                 s.Overlays.Clear();
                 if (d.Overlays != null)
                     foreach (OverlayData od in d.Overlays)
@@ -1010,16 +1017,21 @@ namespace LcdFusion
                 default: _dirtyValk = true; break;
             }
             _dirtyPreview = true;
+            MarkPreviewSlotDirtyLocked(LcdFusion.Drivers.ScreenKeys.FromLegacy(screen));
         }
 
         // ---- engine loop ------------------------------------------------------------
 
+        private const int SensorPollIntervalMs = 1500;
+
         private void SensorLoop()
         {
+            long lastPollMs = -SensorPollIntervalMs;
             while (_alive)
             {
                 bool activeAndNeeded;
                 bool needWebPayload;
+                bool hasReading;
                 lock (_lock)
                 {
                     bool displaySuspended = _displayOff && _screenOffBehavior != ScreenOffBehavior.RunNormally;
@@ -1027,8 +1039,10 @@ namespace LcdFusion
                     bool valkNeeds = _valk.NeedsSensorData();
                     bool boweiNeeds = _bowei.NeedsSensorData();
                     bool thermalNeeds = _thermal.NeedsSensorData();
-                    activeAndNeeded = !displaySuspended && anyConsumer && (valkNeeds || boweiNeeds || thermalNeeds);
-                    needWebPayload = _valk.IsWebWallpaper() || _bowei.IsWebWallpaper() || _thermal.IsWebWallpaper();
+                    bool dynNeeds = AnyDynamicNeedsSensorDataLocked();
+                    activeAndNeeded = !displaySuspended && anyConsumer && (valkNeeds || boweiNeeds || thermalNeeds || dynNeeds);
+                    needWebPayload = _valk.IsWebWallpaper() || _bowei.IsWebWallpaper() || _thermal.IsWebWallpaper() || AnyDynamicIsWebWallpaperLocked();
+                    hasReading = _sensors != null && _sensors.Available;
                 }
 
                 if (!activeAndNeeded)
@@ -1036,6 +1050,18 @@ namespace LcdFusion
                     _sensorWake.WaitOne(500);
                     continue;
                 }
+
+                // Enforce a steady minimum polling interval so spurious _sensorWake.Set() calls
+                // (e.g. from UI status ticks or scene edits) never cause rapid double-polling.
+                long nowMs = _engineClock.ElapsedMilliseconds;
+                long elapsed = nowMs - lastPollMs;
+                if (hasReading && elapsed < SensorPollIntervalMs)
+                {
+                    int waitMs = (int)Math.Max(20, SensorPollIntervalMs - elapsed);
+                    _sensorWake.WaitOne(waitMs);
+                    continue;
+                }
+                lastPollMs = nowMs;
 
                 SensorReading r;
                 try { r = SensorService.Read(); }
@@ -1045,25 +1071,44 @@ namespace LcdFusion
 
                 Dictionary<string, object> webPayload = needWebPayload ? BuildSensorPayload(r) : null;
                 WallpaperFrameSource vWpe = null, bWpe = null, tWpe = null;
+                List<WallpaperFrameSource> dynWpes = null;
                 lock (_lock)
                 {
                     _sensors = r;
-                    if (_valk.NeedsSensorData()) _dirtyValk = true;
-                    if (_bowei.NeedsSensorData()) _dirtyBoWei = true;
-                    if (_thermal.NeedsSensorData()) _dirtyThermal = true;
+                    if (_valk.NeedsSensorData())
+                    {
+                        _dirtyValk = true;
+                        MarkPreviewSlotDirtyLocked(LcdFusion.Drivers.ScreenKeys.Valkyrie);
+                    }
+                    if (_bowei.NeedsSensorData())
+                    {
+                        _dirtyBoWei = true;
+                        MarkPreviewSlotDirtyLocked(LcdFusion.Drivers.ScreenKeys.BoWei);
+                    }
+                    if (_thermal.NeedsSensorData())
+                    {
+                        _dirtyThermal = true;
+                        MarkPreviewSlotDirtyLocked(LcdFusion.Drivers.ScreenKeys.Thermalright);
+                    }
                     if (Scene(_previewScreen).NeedsSensorData()) _dirtyPreview = true;
                     if (_valk.IsWebWallpaper()) vWpe = _valk.Source as WallpaperFrameSource;
                     if (_bowei.IsWebWallpaper()) bWpe = _bowei.Source as WallpaperFrameSource;
                     if (_thermal.IsWebWallpaper()) tWpe = _thermal.Source as WallpaperFrameSource;
+                    dynWpes = OnSensorsUpdatedDynamicLocked();
                 }
                 if (webPayload != null)
                 {
                     if (vWpe != null) vWpe.SetSensors(webPayload);
                     if (bWpe != null) bWpe.SetSensors(webPayload);
                     if (tWpe != null) tWpe.SetSensors(webPayload);
+                    if (dynWpes != null)
+                    {
+                        for (int i = 0; i < dynWpes.Count; i++)
+                            dynWpes[i].SetSensors(webPayload);
+                    }
                 }
 
-                _sensorWake.WaitOne(1000);
+                _sensorWake.WaitOne(SensorPollIntervalMs);
             }
         }
 
@@ -1166,27 +1211,44 @@ namespace LcdFusion
                         thermalFit = _thermal.Fit;
                     }
 
-                    ProcessScheduling.SetHighPerformanceMode(streaming && (tv || tb || tt));
+                    ProcessScheduling.SetHighPerformanceMode(streaming && (tv || tb || tt || HasAnyDynamicTarget()));
 
-                    SyncWallpaperSource(ScreenId.Valkyrie, valkWpe, (streaming && tv) || (previewEnabled && previewScreen == ScreenId.Valkyrie), valkFps, valkFit);
-                    SyncWallpaperSource(ScreenId.BoWei, boweiWpe, (streaming && tb) || (previewEnabled && previewScreen == ScreenId.BoWei), boweiFps, boweiFit);
-                    SyncWallpaperSource(ScreenId.Thermalright, thermalWpe, (streaming && tt) || (previewEnabled && previewScreen == ScreenId.Thermalright), thermalFps, thermalFit);
+                    bool valkPrevVis = previewEnabled && IsKeyVisibleInPreview(LcdFusion.Drivers.ScreenKeys.Valkyrie, tv);
+                    bool boweiPrevVis = previewEnabled && IsKeyVisibleInPreview(LcdFusion.Drivers.ScreenKeys.BoWei, tb);
+                    bool thermalPrevVis = previewEnabled && IsKeyVisibleInPreview(LcdFusion.Drivers.ScreenKeys.Thermalright, tt);
+
+                    SyncWallpaperSource(ScreenId.Valkyrie, valkWpe, (streaming && tv) || valkPrevVis, valkFps, valkFit);
+                    SyncWallpaperSource(ScreenId.BoWei, boweiWpe, (streaming && tb) || boweiPrevVis, boweiFps, boweiFit);
+                    SyncWallpaperSource(ScreenId.Thermalright, thermalWpe, (streaming && tt) || thermalPrevVis, thermalFps, thermalFit);
                     SyncWallpaperErrors(valkWpe, boweiWpe, thermalWpe, streaming, tv, tb, tt, previewEnabled, previewScreen);
 
-                    WallpaperFrameSource previewWpe = previewScreen == ScreenId.BoWei ? boweiWpe : (previewScreen == ScreenId.Thermalright ? thermalWpe : valkWpe);
-                    bool previewHasNewWallpaperFrame = previewWpe == null || previewWpe.HasPendingFrame || previewWpe.LastFrameSequence != _lastPreviewSeq || _lastPreviewSeqScreen != previewScreen;
-                    if (previewEnabled && (_dirtyPreview || (ShouldRefresh(now, lastPreview, previewInterval) && previewHasNewWallpaperFrame)))
+                    bool hasMultiPreview = HasVisiblePreviewKeys();
+                    long multiPreviewWaitMs = long.MaxValue;
+                    bool anyFastPreview = false;
+                    if (previewEnabled)
                     {
-                        if (!string.IsNullOrEmpty(_previewScreenKey) && !IsLegacyKey(_previewScreenKey))
-                            RenderDynamicPreview(_previewScreenKey);
-                        else
-                            RenderPreview(previewScreen);
-                        lastPreview = now;
-                        _dirtyPreview = false;
-                        if (previewWpe != null)
+                        if (hasMultiPreview)
                         {
-                            _lastPreviewSeq = previewWpe.LastFrameSequence;
-                            _lastPreviewSeqScreen = previewScreen;
+                            RenderVisiblePreviews(now, out multiPreviewWaitMs, out anyFastPreview);
+                        }
+                        else
+                        {
+                            WallpaperFrameSource previewWpe = previewScreen == ScreenId.BoWei ? boweiWpe : (previewScreen == ScreenId.Thermalright ? thermalWpe : valkWpe);
+                            bool previewHasNewWallpaperFrame = previewWpe == null || previewWpe.HasPendingFrame || previewWpe.LastFrameSequence != _lastPreviewSeq || _lastPreviewSeqScreen != previewScreen;
+                            if (_dirtyPreview || (ShouldRefresh(now, lastPreview, previewInterval) && previewHasNewWallpaperFrame))
+                            {
+                                if (!string.IsNullOrEmpty(_previewScreenKey) && !IsLegacyKey(_previewScreenKey))
+                                    RenderDynamicPreview(_previewScreenKey);
+                                else
+                                    RenderPreview(previewScreen);
+                                lastPreview = now;
+                                _dirtyPreview = false;
+                                if (previewWpe != null)
+                                {
+                                    _lastPreviewSeq = previewWpe.LastFrameSequence;
+                                    _lastPreviewSeqScreen = previewScreen;
+                                }
+                            }
                         }
                     }
 
@@ -1225,14 +1287,18 @@ namespace LcdFusion
                         }
                     }
 
-                    TickDynamicScreens(now, delta, streaming);
+                    long dynamicWaitMs;
+                    bool anyFastDynamic;
+                    TickDynamicScreens(now, delta, streaming, out dynamicWaitMs, out anyFastDynamic);
 
                     int sleepMs = ComputeLoopSleepMs(
                         _engineClock.ElapsedMilliseconds,
-                        previewEnabled, lastPreview, previewInterval,
+                        previewEnabled && !hasMultiPreview, lastPreview, previewInterval,
+                        previewEnabled && hasMultiPreview, multiPreviewWaitMs, anyFastPreview,
                         streaming && tv, lastValk, valkInterval,
                         streaming && tb, lastBoWei, boweiInterval,
-                        streaming && tt, lastThermal, thermalInterval);
+                        streaming && tt, lastThermal, thermalInterval,
+                        dynamicWaitMs, anyFastDynamic);
                     Thread.Sleep(sleepMs);
                 }
             }
@@ -1242,20 +1308,29 @@ namespace LcdFusion
             }
         }
 
-        private static int ComputeLoopSleepMs(
+        internal static int ComputeLoopSleepMs(
             long now,
-            bool previewActive, long lastPreview, int previewInterval,
+            bool legacyPreviewActive, long lastPreview, int previewInterval,
+            bool multiPreviewActive, long multiPreviewWaitMs, bool anyFastMultiPreview,
             bool valkActive, long lastValk, int valkInterval,
             bool boweiActive, long lastBoWei, int boweiInterval,
-            bool thermalActive, long lastThermal, int thermalInterval)
+            bool thermalActive, long lastThermal, int thermalInterval,
+            long dynamicWaitMs, bool anyFastDynamic)
         {
             long minWait = 50;
             bool anyFast = false;
 
-            AccumulateWait(now, previewActive, lastPreview, previewInterval, ref minWait, ref anyFast);
+            AccumulateWait(now, legacyPreviewActive, lastPreview, previewInterval, ref minWait, ref anyFast);
+            if (multiPreviewActive)
+            {
+                if (anyFastMultiPreview) anyFast = true;
+                if (multiPreviewWaitMs < minWait) minWait = multiPreviewWaitMs;
+            }
             AccumulateWait(now, valkActive, lastValk, valkInterval, ref minWait, ref anyFast);
             AccumulateWait(now, boweiActive, lastBoWei, boweiInterval, ref minWait, ref anyFast);
             AccumulateWait(now, thermalActive, lastThermal, thermalInterval, ref minWait, ref anyFast);
+            if (anyFastDynamic) anyFast = true;
+            if (dynamicWaitMs < minWait) minWait = dynamicWaitMs;
 
             if (anyFast)
             {
@@ -1304,6 +1379,7 @@ namespace LcdFusion
                     UnloadWallpaperSourceLocked(_valk);
                     UnloadWallpaperSourceLocked(_bowei);
                     UnloadWallpaperSourceLocked(_thermal);
+                    UnloadDynamicWallpapersLocked();
                     DrainPendingDisposeLocked();
                 }
                 Report(true, Loc.T("st.displayOffPaused"));
@@ -1318,6 +1394,7 @@ namespace LcdFusion
                     UnloadWallpaperSourceLocked(_valk);
                     UnloadWallpaperSourceLocked(_bowei);
                     UnloadWallpaperSourceLocked(_thermal);
+                    UnloadDynamicWallpapersLocked();
                     DrainPendingDisposeLocked();
                 }
                 StopAllHardwareServices();
@@ -1332,6 +1409,7 @@ namespace LcdFusion
                 RestoreWallpaperIfUnloaded(ScreenId.Valkyrie, holdUntilFirstFrame);
                 RestoreWallpaperIfUnloaded(ScreenId.BoWei, holdUntilFirstFrame);
                 RestoreWallpaperIfUnloaded(ScreenId.Thermalright, holdUntilFirstFrame);
+                RestoreDynamicWallpapersIfUnloaded();
             }
 
             bool isStreaming;
@@ -1345,6 +1423,7 @@ namespace LcdFusion
                 _dirtyBoWei = true;
                 _dirtyThermal = true;
                 _dirtyPreview = true;
+                MarkAllDynamicAndPreviewsDirtyLocked();
             }
 
             if (isStreaming) PublishCombinedStatus();
@@ -1411,6 +1490,7 @@ namespace LcdFusion
                 fps = EffectiveWallpaperFps(screen);
                 RespawnWallpaperSource(screen, mediaPath, propsCopy, fit, fps);
             }
+            ReloadDynamicWallpapersForGpuChange();
         }
 
         private bool RespawnWallpaperSource(ScreenId screen, string mediaPath, Dictionary<string, string> propStrings, FitMode fit, int fps)
@@ -1467,44 +1547,44 @@ namespace LcdFusion
             {
                 { "name", r.CpuName ?? "" },
                 { "hasTemp", r.HasCpuTemp },
-                { "tempC", Math.Round(r.CpuTempC, 1) },
+                { "tempC", Math.Round(r.CpuTempC, 1, MidpointRounding.AwayFromZero) },
                 { "hasLoad", r.HasCpuLoad },
-                { "load", Math.Round(r.CpuLoad, 1) },
+                { "load", Math.Round(r.CpuLoad, 1, MidpointRounding.AwayFromZero) },
                 { "hasClock", r.HasCpuClock },
-                { "clockMhz", Math.Round(r.CpuClockMhz, 0) },
+                { "clockMhz", Math.Round(r.CpuClockMhz, 0, MidpointRounding.AwayFromZero) },
                 { "hasPower", r.HasCpuPower },
-                { "powerW", Math.Round(r.CpuPowerW, 1) },
-                { "coreLoads", r.CpuCoreLoads != null ? Array.ConvertAll(r.CpuCoreLoads, v => Math.Round(v, 1)) : new double[0] }
+                { "powerW", Math.Round(r.CpuPowerW, 1, MidpointRounding.AwayFromZero) },
+                { "coreLoads", r.CpuCoreLoads != null ? Array.ConvertAll(r.CpuCoreLoads, v => Math.Round(v, 1, MidpointRounding.AwayFromZero)) : new double[0] }
             };
             var gpu = new Dictionary<string, object>
             {
                 { "name", r.GpuName ?? "" },
                 { "hasTemp", r.HasGpuTemp },
-                { "tempC", Math.Round(r.GpuTempC, 1) },
+                { "tempC", Math.Round(r.GpuTempC, 1, MidpointRounding.AwayFromZero) },
                 { "hasHotSpot", r.HasGpuHotSpot },
-                { "hotSpotC", Math.Round(r.GpuHotSpotC, 1) },
+                { "hotSpotC", Math.Round(r.GpuHotSpotC, 1, MidpointRounding.AwayFromZero) },
                 { "hasLoad", r.HasGpuLoad },
-                { "load", Math.Round(r.GpuLoad, 1) },
+                { "load", Math.Round(r.GpuLoad, 1, MidpointRounding.AwayFromZero) },
                 { "hasClock", r.HasGpuClock },
-                { "clockMhz", Math.Round(r.GpuClockMhz, 0) },
+                { "clockMhz", Math.Round(r.GpuClockMhz, 0, MidpointRounding.AwayFromZero) },
                 { "hasMemClock", r.HasGpuMemClock },
-                { "memClockMhz", Math.Round(r.GpuMemClockMhz, 0) },
+                { "memClockMhz", Math.Round(r.GpuMemClockMhz, 0, MidpointRounding.AwayFromZero) },
                 { "hasPower", r.HasGpuPower },
-                { "powerW", Math.Round(r.GpuPowerW, 1) },
+                { "powerW", Math.Round(r.GpuPowerW, 1, MidpointRounding.AwayFromZero) },
                 { "hasVram", r.HasGpuVram },
-                { "vramUsedMb", Math.Round(r.GpuVramUsedMb, 0) },
-                { "vramTotalMb", Math.Round(r.GpuVramTotalMb, 0) },
+                { "vramUsedMb", Math.Round(r.GpuVramUsedMb, 0, MidpointRounding.AwayFromZero) },
+                { "vramTotalMb", Math.Round(r.GpuVramTotalMb, 0, MidpointRounding.AwayFromZero) },
                 { "hasFan", r.HasGpuFan },
-                { "fanRpm", Math.Round(r.GpuFanRpm, 0) },
+                { "fanRpm", Math.Round(r.GpuFanRpm, 0, MidpointRounding.AwayFromZero) },
                 { "hasFanPct", r.HasGpuFanPct },
-                { "fanPct", Math.Round(r.GpuFanPct, 0) }
+                { "fanPct", Math.Round(r.GpuFanPct, 0, MidpointRounding.AwayFromZero) }
             };
             var ram = new Dictionary<string, object>
             {
                 { "hasLoad", r.HasRamLoad },
-                { "load", Math.Round(r.RamLoad, 1) },
-                { "usedGb", Math.Round(r.RamUsedGb, 2) },
-                { "totalGb", Math.Round(r.RamTotalGb, 2) }
+                { "load", Math.Round(r.RamLoad, 1, MidpointRounding.AwayFromZero) },
+                { "usedGb", Math.Round(r.RamUsedGb, 2, MidpointRounding.AwayFromZero) },
+                { "totalGb", Math.Round(r.RamTotalGb, 2, MidpointRounding.AwayFromZero) }
             };
             return new Dictionary<string, object>
             {
@@ -1714,12 +1794,18 @@ namespace LcdFusion
             return RenderSceneObject(Scene(screen), w, h);
         }
 
+        internal Bitmap RenderSceneForTest(string screenKey, int w, int h)
+        {
+            return RenderSceneObject(Scene(screenKey), w, h);
+        }
+
         private Bitmap RenderSceneObject(LcdScene sceneRef, int w, int h)
         {
             // Snapshot scene fields + overlay copies under lock, then render unlocked.
             // Because old IBackgroundSource instances are disposed only on the Loop thread,
             // the captured source reference remains valid for the duration of this render call.
-            BackgroundKind bg; Color bgColor; IBackgroundSource bgSource;
+            BackgroundKind bg; Color bgColor; Color accentColor; string dashboardId; bool roundMask;
+            IBackgroundSource bgSource;
             double rotation; bool flip; double scale, scaleX, scaleY, panX, panY; FitMode fit;
             List<Overlay> overlays = new List<Overlay>();
             SensorReading sensors;
@@ -1727,6 +1813,9 @@ namespace LcdFusion
             {
                 LcdScene scene = sceneRef;
                 bg = scene.Background; bgColor = scene.BgColor;
+                accentColor = scene.AccentColor;
+                dashboardId = scene.DashboardId;
+                roundMask = scene.RoundMask;
                 rotation = scene.Rotation; flip = scene.FlipH; scale = scene.Scale; scaleX = scene.ScaleX; scaleY = scene.ScaleY; panX = scene.PanX; panY = scene.PanY; fit = scene.Fit;
                 bgSource = (bg == BackgroundKind.Image || bg == BackgroundKind.Gif || bg == BackgroundKind.Wallpaper) ? scene.Source : null;
                 foreach (Overlay o in scene.Overlays) overlays.Add(o.Clone());
@@ -1750,17 +1839,43 @@ namespace LcdFusion
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.TextRenderingHint = TextRenderingHint.AntiAlias;
 
-                if (bg == BackgroundKind.Color)
+                if (bg == BackgroundKind.Dashboard)
+                {
+                    DashboardRenderer.Render(g, dashboardId, sensors, accentColor, w, h, roundMask);
+                }
+                else if (bg == BackgroundKind.Color)
+                {
                     using (SolidBrush b = new SolidBrush(bgColor)) g.FillRectangle(b, 0, 0, w, h);
+                }
                 else
+                {
                     using (LinearGradientBrush b = new LinearGradientBrush(new Rectangle(0, 0, w, h), BgTop, BgBottom, 90f))
                         g.FillRectangle(b, 0, 0, w, h);
+                }
 
                 if (sourceFrame != null) DrawTransformed(g, sourceFrame, w, h, rotation, flip, scale, scaleX, scaleY, panX, panY, fit);
 
-                foreach (Overlay o in overlays) DrawOverlay(g, o, sensors, w, h);
+                if (overlays.Count > 0)
+                    foreach (Overlay o in overlays) DrawOverlay(g, o, sensors, w, h);
+
+                if (roundMask)
+                    ApplyCircularMask(g, w, h);
             }
             return bmp;
+        }
+
+        private static void ApplyCircularMask(Graphics g, int w, int h)
+        {
+            float d = Math.Min(w, h);
+            float cx = (w - d) * 0.5f;
+            float cy = (h - d) * 0.5f;
+            using (var path = new GraphicsPath(FillMode.Alternate))
+            {
+                path.AddRectangle(new RectangleF(-1f, -1f, w + 2f, h + 2f));
+                path.AddEllipse(cx, cy, d, d);
+                using (var maskBrush = new SolidBrush(Color.Black))
+                    g.FillPath(maskBrush, path);
+            }
         }
 
         private static void DrawTransformed(Graphics g, Image src, int w, int h, double rotation, bool flip,
@@ -1914,7 +2029,7 @@ namespace LcdFusion
             }
         }
 
-        private static string Round(double v) { return ((int)Math.Round(v)).ToString(); }
+        private static string Round(double v) { return ((int)Math.Round(v, MidpointRounding.AwayFromZero)).ToString(); }
 
         // ---- pixel access -----------------------------------------------------------
 

@@ -7,8 +7,7 @@ using System.Windows.Shell;
 
 namespace LcdFusion
 {
-    // Centralised dark design system applied to the whole window. Authored as XAML
-    // (single-quoted attributes so it embeds cleanly) and parsed at startup.
+    // Centralised Mica Dark + borderless ghost controls design system applied to the whole window.
     internal static class Theme
     {
         private const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
@@ -20,9 +19,9 @@ namespace LcdFusion
         private const int DWMWCP_ROUND = 2;
 
         // Win32 COLORREF is 0x00BBGGRR
-        private const int CaptionBgColorRef = 0x00150D0A;   // #0A0D15
-        private const int CaptionTextColorRef = 0x00F7F0EC; // #ECF0F7
-        private const int BorderColorRef = 0x0040271E;      // #1E2740
+        private const int CaptionBgColorRef = 0x00120D0B;   // #0B0D12
+        private const int CaptionTextColorRef = 0x00F8F0EC; // #ECF0F8
+        private const int BorderColorRef = 0x00241D18;      // subtle dark border
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
@@ -50,7 +49,7 @@ namespace LcdFusion
             if (window == null) return;
             var chrome = new WindowChrome
             {
-                CaptionHeight = 36,
+                CaptionHeight = 44,
                 ResizeBorderThickness = new Thickness(6),
                 GlassFrameThickness = new Thickness(0, 0, 0, 1),
                 CornerRadius = new CornerRadius(0),
@@ -88,28 +87,211 @@ namespace LcdFusion
 
         private const string Xaml = @"
 <ResourceDictionary xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
-                    xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'>
+                    xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
+                    xmlns:sys='clr-namespace:System;assembly=mscorlib'>
 
-  <SolidColorBrush x:Key='Bg' Color='#0A0D15'/>
-  <SolidColorBrush x:Key='Surface' Color='#141A28'/>
-  <SolidColorBrush x:Key='Surface2' Color='#1B2336'/>
-  <SolidColorBrush x:Key='Panel' Color='#0E131F'/>
-  <SolidColorBrush x:Key='Border' Color='#28324A'/>
-  <SolidColorBrush x:Key='BorderSoft' Color='#1E2740'/>
-  <SolidColorBrush x:Key='Text' Color='#ECF0F7'/>
-  <SolidColorBrush x:Key='Muted' Color='#8B96AB'/>
-  <SolidColorBrush x:Key='Accent' Color='#6C8CFF'/>
-  <SolidColorBrush x:Key='AccentHover' Color='#87A1FF'/>
+  <!-- Mica Dark Design Tokens -->
+  <SolidColorBrush x:Key='Bg' Color='#0B0D12'/>
+  <RadialGradientBrush x:Key='WindowGlowBrush' GradientOrigin='0.20,0.00' Center='0.20,0.00' RadiusX='0.85' RadiusY='0.58'>
+    <GradientStop Color='#125E8BFF' Offset='0.0'/>
+    <GradientStop Color='#000B0D12' Offset='1.0'/>
+  </RadialGradientBrush>
+
+  <SolidColorBrush x:Key='CardBg' Color='#9E161B26'/>
+  <SolidColorBrush x:Key='CardHoverBg' Color='#BD1A202D'/>
+  <SolidColorBrush x:Key='CardActiveBg' Color='#D91C2436'/>
+  <SolidColorBrush x:Key='DrawerBg' Color='#F50F131C'/>
+  <SolidColorBrush x:Key='BezelBg' Color='#05070B'/>
+  <SolidColorBrush x:Key='BezelBorder' Color='#1B2232'/>
+
+  <SolidColorBrush x:Key='Surface' Color='#141925'/>
+  <SolidColorBrush x:Key='Surface2' Color='#1B2233'/>
+  <SolidColorBrush x:Key='Panel' Color='#0E121B'/>
+  <SolidColorBrush x:Key='Border' Color='#242E44'/>
+  <SolidColorBrush x:Key='BorderSoft' Color='#12FFFFFF'/>
+  <SolidColorBrush x:Key='BorderHover' Color='#20FFFFFF'/>
+  <SolidColorBrush x:Key='AccentBorder' Color='#8C5E8BFF'/>
+
+  <SolidColorBrush x:Key='Text' Color='#ECF0F8'/>
+  <SolidColorBrush x:Key='Subtle' Color='#94A3B8'/>
+  <SolidColorBrush x:Key='Muted' Color='#738096'/>
+  <SolidColorBrush x:Key='Accent' Color='#5E8BFF'/>
+  <SolidColorBrush x:Key='AccentHover' Color='#7BA0FF'/>
+  <SolidColorBrush x:Key='AccentSoft' Color='#245E8BFF'/>
+  <SolidColorBrush x:Key='AccentSoftHover' Color='#385E8BFF'/>
+  <SolidColorBrush x:Key='AccentLightText' Color='#8AB0FF'/>
   <SolidColorBrush x:Key='AccentText' Color='#0A0E18'/>
-  <SolidColorBrush x:Key='Hover' Color='#232C42'/>
-  <SolidColorBrush x:Key='Green' Color='#3FD18B'/>
-  <SolidColorBrush x:Key='Red' Color='#FF6B81'/>
 
-  <!-- Buttons -->
+  <SolidColorBrush x:Key='Hover' Color='#14FFFFFF'/>
+  <SolidColorBrush x:Key='Pressed' Color='#1FFFFFFF'/>
+  <SolidColorBrush x:Key='LedOn' Color='#34D399'/>
+  <SolidColorBrush x:Key='LedOff' Color='#EF4444'/>
+  <SolidColorBrush x:Key='Green' Color='#34D399'/>
+  <SolidColorBrush x:Key='Red' Color='#EF4444'/>
+
+  <!-- Borderless Ghost Icon Button -->
+  <Style x:Key='GhostIconBtn' TargetType='Button'>
+    <Setter Property='Background' Value='Transparent'/>
+    <Setter Property='BorderBrush' Value='Transparent'/>
+    <Setter Property='BorderThickness' Value='0'/>
+    <Setter Property='Foreground' Value='{StaticResource Muted}'/>
+    <Setter Property='HorizontalContentAlignment' Value='Center'/>
+    <Setter Property='Cursor' Value='Hand'/>
+    <Setter Property='Focusable' Value='False'/>
+    <Setter Property='Padding' Value='0'/>
+    <Setter Property='SnapsToDevicePixels' Value='True'/>
+    <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
+    <Setter Property='Template'>
+      <Setter.Value>
+        <ControlTemplate TargetType='Button'>
+          <Border x:Name='bd' CornerRadius='8' Background='{TemplateBinding Background}'
+                  Padding='{TemplateBinding Padding}' SnapsToDevicePixels='True'>
+            <ContentPresenter HorizontalAlignment='{TemplateBinding HorizontalContentAlignment}' VerticalAlignment='Center'
+                              TextElement.Foreground='{TemplateBinding Foreground}'/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property='IsMouseOver' Value='True'>
+              <Setter TargetName='bd' Property='Background' Value='#14FFFFFF'/>
+              <Setter Property='Foreground' Value='#F8FAFC'/>
+            </Trigger>
+            <Trigger Property='IsPressed' Value='True'>
+              <Setter TargetName='bd' Property='Background' Value='#1FFFFFFF'/>
+              <Setter Property='Foreground' Value='#FFFFFF'/>
+            </Trigger>
+            <Trigger Property='IsEnabled' Value='False'>
+              <Setter TargetName='bd' Property='Opacity' Value='0.35'/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <!-- Active / Toggled Ghost Button (Circle Mask, Fit/Fill, ScreenOff Pill) -->
+  <Style x:Key='GhostToggleBtn' TargetType='Button' BasedOn='{StaticResource GhostIconBtn}'>
+    <Setter Property='Background' Value='{StaticResource AccentSoft}'/>
+    <Setter Property='Foreground' Value='{StaticResource AccentLightText}'/>
+    <Setter Property='Template'>
+      <Setter.Value>
+        <ControlTemplate TargetType='Button'>
+          <Border x:Name='bd' CornerRadius='8' Background='{TemplateBinding Background}'
+                  Padding='{TemplateBinding Padding}' SnapsToDevicePixels='True'>
+            <ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'
+                              TextElement.Foreground='{TemplateBinding Foreground}'/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property='IsMouseOver' Value='True'>
+              <Setter TargetName='bd' Property='Background' Value='{StaticResource AccentSoftHover}'/>
+              <Setter Property='Foreground' Value='#B4CCFF'/>
+            </Trigger>
+            <Trigger Property='IsPressed' Value='True'>
+              <Setter TargetName='bd' Property='Background' Value='#455E8BFF'/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <!-- LED Dot Button Hit Target (28x28 transparent, soft hover) -->
+  <Style x:Key='LedDotBtn' TargetType='Button'>
+    <Setter Property='Width' Value='28'/>
+    <Setter Property='Height' Value='28'/>
+    <Setter Property='Background' Value='Transparent'/>
+    <Setter Property='BorderThickness' Value='0'/>
+    <Setter Property='Cursor' Value='Hand'/>
+    <Setter Property='Focusable' Value='False'/>
+    <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
+    <Setter Property='Template'>
+      <Setter.Value>
+        <ControlTemplate TargetType='Button'>
+          <Border x:Name='bd' CornerRadius='8' Background='{TemplateBinding Background}' SnapsToDevicePixels='True'>
+            <ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property='IsMouseOver' Value='True'>
+              <Setter TargetName='bd' Property='Background' Value='#12FFFFFF'/>
+            </Trigger>
+            <Trigger Property='IsPressed' Value='True'>
+              <Setter TargetName='bd' Property='Background' Value='#1FFFFFFF'/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <!-- Drawer 3-Segment Tab Buttons -->
+  <Style x:Key='SegTabBtn' TargetType='Button'>
+    <Setter Property='Background' Value='Transparent'/>
+    <Setter Property='Foreground' Value='{StaticResource Subtle}'/>
+    <Setter Property='BorderThickness' Value='0'/>
+    <Setter Property='FontSize' Value='12'/>
+    <Setter Property='FontWeight' Value='Medium'/>
+    <Setter Property='Padding' Value='8,6,8,6'/>
+    <Setter Property='Cursor' Value='Hand'/>
+    <Setter Property='Focusable' Value='False'/>
+    <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
+    <Setter Property='Template'>
+      <Setter.Value>
+        <ControlTemplate TargetType='Button'>
+          <Border x:Name='bd' CornerRadius='8' Background='{TemplateBinding Background}'
+                  Padding='{TemplateBinding Padding}' SnapsToDevicePixels='True'>
+            <ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'
+                              TextElement.Foreground='{TemplateBinding Foreground}'/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property='IsMouseOver' Value='True'>
+              <Setter Property='Foreground' Value='#ECF0F8'/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <Style x:Key='SegTabBtnActive' TargetType='Button' BasedOn='{StaticResource SegTabBtn}'>
+    <Setter Property='Background' Value='#1AFFFFFF'/>
+    <Setter Property='Foreground' Value='#FFFFFF'/>
+    <Setter Property='FontWeight' Value='SemiBold'/>
+  </Style>
+
+  <!-- Subtle Ghost Pill Button (inline repair actions / empty-state release) -->
+  <Style x:Key='GhostPillBtn' TargetType='Button'>
+    <Setter Property='Background' Value='#18FFFFFF'/>
+    <Setter Property='Foreground' Value='{StaticResource Text}'/>
+    <Setter Property='BorderBrush' Value='#24FFFFFF'/>
+    <Setter Property='BorderThickness' Value='1'/>
+    <Setter Property='FontSize' Value='11.5'/>
+    <Setter Property='FontWeight' Value='Medium'/>
+    <Setter Property='Padding' Value='12,5,12,5'/>
+    <Setter Property='Cursor' Value='Hand'/>
+    <Setter Property='Focusable' Value='False'/>
+    <Setter Property='Template'>
+      <Setter.Value>
+        <ControlTemplate TargetType='Button'>
+          <Border x:Name='bd' CornerRadius='999' Background='{TemplateBinding Background}'
+                  BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}'
+                  Padding='{TemplateBinding Padding}' SnapsToDevicePixels='True'>
+            <ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'
+                              TextElement.Foreground='{TemplateBinding Foreground}'/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property='IsMouseOver' Value='True'>
+              <Setter TargetName='bd' Property='Background' Value='#28FFFFFF'/>
+              <Setter TargetName='bd' Property='BorderBrush' Value='#40FFFFFF'/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <!-- Standard Dialog Buttons (retained for About/License modal) -->
   <Style x:Key='BtnBase' TargetType='Button'>
     <Setter Property='Cursor' Value='Hand'/>
     <Setter Property='FontWeight' Value='SemiBold'/>
-    <Setter Property='FontSize' Value='13'/>
+    <Setter Property='FontSize' Value='12.5'/>
     <Setter Property='BorderThickness' Value='1'/>
     <Setter Property='BorderBrush' Value='Transparent'/>
     <Setter Property='HorizontalContentAlignment' Value='Center'/>
@@ -134,7 +316,7 @@ namespace LcdFusion
   <Style x:Key='BtnPrimary' TargetType='Button' BasedOn='{StaticResource BtnBase}'>
     <Setter Property='Background' Value='{StaticResource Accent}'/>
     <Setter Property='Foreground' Value='{StaticResource AccentText}'/>
-    <Setter Property='Padding' Value='18,9,18,9'/>
+    <Setter Property='Padding' Value='16,8,16,8'/>
     <Style.Triggers>
       <Trigger Property='IsMouseOver' Value='True'><Setter Property='Background' Value='{StaticResource AccentHover}'/></Trigger>
     </Style.Triggers>
@@ -144,45 +326,16 @@ namespace LcdFusion
     <Setter Property='Background' Value='{StaticResource Surface2}'/>
     <Setter Property='Foreground' Value='{StaticResource Text}'/>
     <Setter Property='BorderBrush' Value='{StaticResource BorderSoft}'/>
-    <Setter Property='Padding' Value='15,8,15,8'/>
+    <Setter Property='Padding' Value='14,7,14,7'/>
     <Style.Triggers>
-      <Trigger Property='IsMouseOver' Value='True'><Setter Property='Background' Value='{StaticResource Hover}'/></Trigger>
+      <Trigger Property='IsMouseOver' Value='True'><Setter Property='Background' Value='#242C42'/></Trigger>
     </Style.Triggers>
   </Style>
 
-  <Style x:Key='BtnChip' TargetType='Button' BasedOn='{StaticResource BtnBase}'>
-    <Setter Property='Background' Value='{StaticResource Surface2}'/>
-    <Setter Property='Foreground' Value='{StaticResource Text}'/>
-    <Setter Property='BorderBrush' Value='{StaticResource BorderSoft}'/>
-    <Setter Property='Padding' Value='12,7,12,7'/>
-    <Setter Property='FontWeight' Value='Normal'/>
-    <Style.Triggers>
-      <Trigger Property='IsMouseOver' Value='True'>
-        <Setter Property='Background' Value='{StaticResource Hover}'/>
-        <Setter Property='BorderBrush' Value='{StaticResource Border}'/>
-      </Trigger>
-    </Style.Triggers>
-  </Style>
-
-  <Style x:Key='BtnDanger' TargetType='Button' BasedOn='{StaticResource BtnChip}'>
-    <Setter Property='Foreground' Value='{StaticResource Red}'/>
-    <Style.Triggers>
-      <Trigger Property='IsMouseOver' Value='True'><Setter Property='Background' Value='#3A2030'/></Trigger>
-    </Style.Triggers>
-  </Style>
-
-  <Style x:Key='SegBtn' TargetType='Button' BasedOn='{StaticResource BtnBase}'>
-    <Setter Property='Background' Value='Transparent'/>
-    <Setter Property='Foreground' Value='{StaticResource Muted}'/>
-    <Setter Property='Padding' Value='18,8,18,8'/>
-    <Style.Triggers>
-      <Trigger Property='IsMouseOver' Value='True'><Setter Property='Foreground' Value='{StaticResource Text}'/></Trigger>
-    </Style.Triggers>
-  </Style>
-
+  <!-- Window Caption Buttons (44px tall) -->
   <Style x:Key='WinCaptionBtn' TargetType='Button'>
-    <Setter Property='Width' Value='46'/>
-    <Setter Property='Height' Value='36'/>
+    <Setter Property='Width' Value='42'/>
+    <Setter Property='Height' Value='44'/>
     <Setter Property='Background' Value='Transparent'/>
     <Setter Property='Foreground' Value='{StaticResource Muted}'/>
     <Setter Property='BorderThickness' Value='0'/>
@@ -197,11 +350,11 @@ namespace LcdFusion
           </Border>
           <ControlTemplate.Triggers>
             <Trigger Property='IsMouseOver' Value='True'>
-              <Setter TargetName='bd' Property='Background' Value='{StaticResource Surface2}'/>
+              <Setter TargetName='bd' Property='Background' Value='#14FFFFFF'/>
               <Setter Property='Foreground' Value='{StaticResource Text}'/>
             </Trigger>
             <Trigger Property='IsPressed' Value='True'>
-              <Setter TargetName='bd' Property='Background' Value='{StaticResource Hover}'/>
+              <Setter TargetName='bd' Property='Background' Value='#1FFFFFFF'/>
             </Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>
@@ -231,15 +384,15 @@ namespace LcdFusion
     </Setter>
   </Style>
 
-  <!-- Slider -->
+  <!-- Glacier Slim Slider -->
   <Style x:Key='SliderThumb' TargetType='Thumb'>
     <Setter Property='Cursor' Value='Hand'/>
     <Setter Property='Template'>
       <Setter.Value>
         <ControlTemplate TargetType='Thumb'>
-          <Grid Width='16' Height='16'>
+          <Grid Width='14' Height='14'>
             <Ellipse Fill='{StaticResource Accent}'/>
-            <Ellipse Margin='4' Fill='{StaticResource Text}'/>
+            <Ellipse Margin='3.5' Fill='#FFFFFF'/>
           </Grid>
         </ControlTemplate>
       </Setter.Value>
@@ -250,7 +403,7 @@ namespace LcdFusion
     <Setter Property='Template'>
       <Setter.Value>
         <ControlTemplate TargetType='RepeatButton'>
-          <Border Height='4' CornerRadius='2' VerticalAlignment='Center' Background='{StaticResource Accent}'/>
+          <Border Height='3.5' CornerRadius='2' VerticalAlignment='Center' Background='{StaticResource Accent}'/>
         </ControlTemplate>
       </Setter.Value>
     </Setter>
@@ -266,12 +419,12 @@ namespace LcdFusion
     </Setter>
   </Style>
   <Style TargetType='Slider'>
-    <Setter Property='Height' Value='22'/>
+    <Setter Property='Height' Value='20'/>
     <Setter Property='Template'>
       <Setter.Value>
         <ControlTemplate TargetType='Slider'>
           <Grid VerticalAlignment='Center'>
-            <Border Height='4' CornerRadius='2' VerticalAlignment='Center' Background='{StaticResource Border}'/>
+            <Border Height='3.5' CornerRadius='2' VerticalAlignment='Center' Background='#1EFFFFFF'/>
             <Track x:Name='PART_Track'>
               <Track.DecreaseRepeatButton><RepeatButton Command='Slider.DecreaseLarge' Style='{StaticResource SliderFill}'/></Track.DecreaseRepeatButton>
               <Track.Thumb><Thumb Style='{StaticResource SliderThumb}'/></Track.Thumb>
@@ -287,11 +440,11 @@ namespace LcdFusion
   <Style TargetType='TextBox'>
     <Setter Property='Foreground' Value='{StaticResource Text}'/>
     <Setter Property='CaretBrush' Value='{StaticResource Text}'/>
-    <Setter Property='Background' Value='{StaticResource Panel}'/>
-    <Setter Property='BorderBrush' Value='{StaticResource Border}'/>
+    <Setter Property='Background' Value='#4005070B'/>
+    <Setter Property='BorderBrush' Value='{StaticResource BorderSoft}'/>
     <Setter Property='BorderThickness' Value='1'/>
-    <Setter Property='Padding' Value='10,7,10,7'/>
-    <Setter Property='FontSize' Value='13'/>
+    <Setter Property='Padding' Value='8,6,8,6'/>
+    <Setter Property='FontSize' Value='12'/>
     <Setter Property='Template'>
       <Setter.Value>
         <ControlTemplate TargetType='TextBox'>
@@ -310,18 +463,18 @@ namespace LcdFusion
   <!-- CheckBox -->
   <Style TargetType='CheckBox'>
     <Setter Property='Foreground' Value='{StaticResource Text}'/>
-    <Setter Property='FontSize' Value='13'/>
+    <Setter Property='FontSize' Value='12'/>
     <Setter Property='Cursor' Value='Hand'/>
     <Setter Property='Template'>
       <Setter.Value>
         <ControlTemplate TargetType='CheckBox'>
           <StackPanel Orientation='Horizontal' Background='Transparent'>
-            <Border x:Name='box' Width='19' Height='19' CornerRadius='6' VerticalAlignment='Center'
-                    Background='{StaticResource Panel}' BorderBrush='{StaticResource Border}' BorderThickness='1'>
-              <Path x:Name='check' Stretch='Uniform' Margin='4' Data='M0,5 L4,9 L11,0'
-                    Stroke='{StaticResource AccentText}' StrokeThickness='2' Visibility='Collapsed'/>
+            <Border x:Name='box' Width='17' Height='17' CornerRadius='5' VerticalAlignment='Center'
+                    Background='#4005070B' BorderBrush='#28FFFFFF' BorderThickness='1'>
+              <Path x:Name='check' Stretch='Uniform' Margin='3.5' Data='M0,5 L4,9 L11,0'
+                    Stroke='#0A0E18' StrokeThickness='2.1' Visibility='Collapsed'/>
             </Border>
-            <ContentPresenter Margin='10,0,0,0' VerticalAlignment='Center' TextElement.Foreground='{TemplateBinding Foreground}'/>
+            <ContentPresenter Margin='8,0,0,0' VerticalAlignment='Center' TextElement.Foreground='{TemplateBinding Foreground}'/>
           </StackPanel>
           <ControlTemplate.Triggers>
             <Trigger Property='IsChecked' Value='True'>
@@ -336,36 +489,50 @@ namespace LcdFusion
     </Setter>
   </Style>
 
-  <!-- ComboBox -->
+  <!-- Compact Dark ComboBox -->
   <ControlTemplate x:Key='ComboToggle' TargetType='ToggleButton'>
-    <Border x:Name='bd' Background='{StaticResource Surface2}' BorderBrush='{StaticResource Border}'
-            BorderThickness='1' CornerRadius='8'>
-      <Path HorizontalAlignment='Right' VerticalAlignment='Center' Margin='0,0,12,0'
-            Data='M0,0 L7,0 L3.5,5 Z' Fill='{StaticResource Muted}'/>
+    <Border x:Name='bd' Background='#10FFFFFF' BorderBrush='{StaticResource BorderSoft}'
+            BorderThickness='1' CornerRadius='7'>
+      <Path HorizontalAlignment='Right' VerticalAlignment='Center' Margin='0,0,9,0'
+            Data='M0,0 L6,0 L3,4 Z' Fill='{StaticResource Muted}'/>
     </Border>
     <ControlTemplate.Triggers>
-      <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='bd' Property='BorderBrush' Value='{StaticResource Accent}'/></Trigger>
+      <Trigger Property='IsMouseOver' Value='True'>
+        <Setter TargetName='bd' Property='Background' Value='#18FFFFFF'/>
+        <Setter TargetName='bd' Property='BorderBrush' Value='{StaticResource BorderHover}'/>
+      </Trigger>
     </ControlTemplate.Triggers>
   </ControlTemplate>
   <Style TargetType='ComboBox'>
     <Setter Property='Foreground' Value='{StaticResource Text}'/>
-    <Setter Property='Height' Value='34'/>
-    <Setter Property='FontSize' Value='13'/>
+    <Setter Property='Height' Value='28'/>
+    <Setter Property='FontSize' Value='12'/>
+    <Setter Property='Cursor' Value='Hand'/>
     <Setter Property='Template'>
       <Setter.Value>
         <ControlTemplate TargetType='ComboBox'>
           <Grid>
             <ToggleButton Focusable='False' ClickMode='Press' Template='{StaticResource ComboToggle}'
                           IsChecked='{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}'/>
-            <ContentPresenter Margin='12,0,32,0' VerticalAlignment='Center' HorizontalAlignment='Left'
-                              Content='{TemplateBinding SelectionBoxItem}' ContentTemplate='{TemplateBinding SelectionBoxItemTemplate}'
-                              IsHitTestVisible='False' TextElement.Foreground='{StaticResource Text}'/>
+            <Border Margin='9,0,24,0' ClipToBounds='True' IsHitTestVisible='False'>
+              <ContentPresenter VerticalAlignment='Center' HorizontalAlignment='Stretch'
+                                Content='{TemplateBinding SelectionBoxItem}'
+                                ContentTemplate='{TemplateBinding SelectionBoxItemTemplate}'
+                                ContentStringFormat='{TemplateBinding SelectionBoxItemStringFormat}'
+                                TextElement.Foreground='{TemplateBinding Foreground}'>
+                <ContentPresenter.Resources>
+                  <DataTemplate DataType='{x:Type sys:String}'>
+                    <TextBlock Text='{Binding}' TextTrimming='CharacterEllipsis' TextWrapping='NoWrap'/>
+                  </DataTemplate>
+                </ContentPresenter.Resources>
+              </ContentPresenter>
+            </Border>
             <Popup x:Name='PART_Popup' AllowsTransparency='True' Placement='Bottom' Focusable='False'
                    PopupAnimation='Fade' IsOpen='{TemplateBinding IsDropDownOpen}'>
-              <Border Margin='0,4,0,0' Background='{StaticResource Surface}' BorderBrush='{StaticResource Border}'
+              <Border Margin='0,4,0,0' Background='#FA121722' BorderBrush='{StaticResource BorderHover}'
                       BorderThickness='1' CornerRadius='8'
                       MinWidth='{Binding ActualWidth, RelativeSource={RelativeSource Mode=FindAncestor, AncestorType={x:Type ComboBox}}}'>
-                <ScrollViewer MaxHeight='260'><StackPanel IsItemsHost='True' Margin='4'/></ScrollViewer>
+                <ScrollViewer MaxHeight='240'><StackPanel IsItemsHost='True' Margin='4'/></ScrollViewer>
               </Border>
             </Popup>
           </Grid>
@@ -375,28 +542,35 @@ namespace LcdFusion
   </Style>
   <Style TargetType='ComboBoxItem'>
     <Setter Property='Foreground' Value='{StaticResource Text}'/>
-    <Setter Property='FontSize' Value='13'/>
-    <Setter Property='Padding' Value='10,8,10,8'/>
+    <Setter Property='FontSize' Value='12'/>
+    <Setter Property='Padding' Value='8,6,8,6'/>
     <Setter Property='Cursor' Value='Hand'/>
     <Setter Property='Template'>
       <Setter.Value>
         <ControlTemplate TargetType='ComboBoxItem'>
-          <Border x:Name='bd' Background='Transparent' CornerRadius='6' Padding='{TemplateBinding Padding}'>
+          <Border x:Name='bd' Background='Transparent' CornerRadius='5' Padding='{TemplateBinding Padding}'>
             <ContentPresenter TextElement.Foreground='{TemplateBinding Foreground}'/>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property='IsHighlighted' Value='True'><Setter TargetName='bd' Property='Background' Value='{StaticResource Hover}'/></Trigger>
+            <Trigger Property='IsHighlighted' Value='True'><Setter TargetName='bd' Property='Background' Value='#18FFFFFF'/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>
       </Setter.Value>
     </Setter>
   </Style>
 
-  <!-- ScrollBar (slim) -->
+  <!-- Ultra-Slim 6px Capsule ScrollBar -->
   <Style x:Key='SbThumb' TargetType='Thumb'>
     <Setter Property='Template'>
       <Setter.Value>
-        <ControlTemplate TargetType='Thumb'><Border CornerRadius='4' Background='{StaticResource Border}' Margin='2'/></ControlTemplate>
+        <ControlTemplate TargetType='Thumb'>
+          <Border x:Name='thumbBd' CornerRadius='3' Background='#1CFFFFFF' Margin='1,2,1,2'/>
+          <ControlTemplate.Triggers>
+            <Trigger Property='IsMouseOver' Value='True'>
+              <Setter TargetName='thumbBd' Property='Background' Value='#38FFFFFF'/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
       </Setter.Value>
     </Setter>
   </Style>
@@ -411,7 +585,7 @@ namespace LcdFusion
   </Style>
   <Style TargetType='ScrollBar'>
     <Setter Property='Background' Value='Transparent'/>
-    <Setter Property='Width' Value='10'/>
+    <Setter Property='Width' Value='6'/>
     <Setter Property='Template'>
       <Setter.Value>
         <ControlTemplate TargetType='ScrollBar'>
@@ -428,7 +602,7 @@ namespace LcdFusion
     <Style.Triggers>
       <Trigger Property='Orientation' Value='Horizontal'>
         <Setter Property='Width' Value='Auto'/>
-        <Setter Property='Height' Value='10'/>
+        <Setter Property='Height' Value='6'/>
         <Setter Property='Template'>
           <Setter.Value>
             <ControlTemplate TargetType='ScrollBar'>
@@ -446,45 +620,56 @@ namespace LcdFusion
     </Style.Triggers>
   </Style>
 
+  <!-- Compact Dark Floating ToolTip -->
   <Style TargetType='ToolTip'>
-    <Setter Property='Background' Value='{StaticResource Surface2}'/>
-    <Setter Property='Foreground' Value='{StaticResource Text}'/>
-    <Setter Property='BorderBrush' Value='{StaticResource Border}'/>
+    <Setter Property='Background' Value='#F50C0F17'/>
+    <Setter Property='Foreground' Value='#E2E8F0'/>
+    <Setter Property='BorderBrush' Value='#1CFFFFFF'/>
     <Setter Property='BorderThickness' Value='1'/>
-    <Setter Property='Padding' Value='9,6,9,6'/>
-    <Setter Property='FontSize' Value='12'/>
+    <Setter Property='Padding' Value='8,4,8,4'/>
+    <Setter Property='FontSize' Value='11.5'/>
+    <Setter Property='Template'>
+      <Setter.Value>
+        <ControlTemplate TargetType='ToolTip'>
+          <Border Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}'
+                  BorderThickness='{TemplateBinding BorderThickness}' CornerRadius='6'
+                  Padding='{TemplateBinding Padding}'>
+            <ContentPresenter/>
+          </Border>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
   </Style>
 
-  <!-- Tray menu items -->
+  <!-- Minimalist Tray Menu Items -->
   <Style x:Key='TrayMenuItem' TargetType='Button'>
     <Setter Property='Cursor' Value='Hand'/>
-    <Setter Property='FontSize' Value='13'/>
+    <Setter Property='FontSize' Value='12'/>
     <Setter Property='FontWeight' Value='Normal'/>
-    <Setter Property='Foreground' Value='{StaticResource Text}'/>
+    <Setter Property='Foreground' Value='#E2E8F0'/>
     <Setter Property='Background' Value='Transparent'/>
-    <Setter Property='BorderBrush' Value='Transparent'/>
     <Setter Property='BorderThickness' Value='0'/>
-    <Setter Property='Padding' Value='10,8,12,8'/>
-    <Setter Property='HorizontalContentAlignment' Value='Stretch'/>
+    <Setter Property='Padding' Value='10,6,10,6'/>
+    <Setter Property='HorizontalContentAlignment' Value='Left'/>
     <Setter Property='SnapsToDevicePixels' Value='True'/>
     <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
     <Setter Property='Template'>
       <Setter.Value>
         <ControlTemplate TargetType='Button'>
-          <Border x:Name='bd' CornerRadius='6' Background='{TemplateBinding Background}'
+          <Border x:Name='bd' CornerRadius='7' Background='{TemplateBinding Background}'
                   Padding='{TemplateBinding Padding}' SnapsToDevicePixels='True'>
             <ContentPresenter HorizontalAlignment='{TemplateBinding HorizontalContentAlignment}'
                               VerticalAlignment='Center' TextElement.Foreground='{TemplateBinding Foreground}'/>
           </Border>
           <ControlTemplate.Triggers>
             <Trigger Property='IsMouseOver' Value='True'>
-              <Setter TargetName='bd' Property='Background' Value='{StaticResource Hover}'/>
+              <Setter TargetName='bd' Property='Background' Value='#16FFFFFF'/>
             </Trigger>
             <Trigger Property='IsKeyboardFocused' Value='True'>
-              <Setter TargetName='bd' Property='Background' Value='{StaticResource Hover}'/>
+              <Setter TargetName='bd' Property='Background' Value='#16FFFFFF'/>
             </Trigger>
             <Trigger Property='IsPressed' Value='True'>
-              <Setter TargetName='bd' Property='Background' Value='{StaticResource Surface2}'/>
+              <Setter TargetName='bd' Property='Background' Value='#22FFFFFF'/>
             </Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>
@@ -493,24 +678,24 @@ namespace LcdFusion
   </Style>
 
   <Style x:Key='TrayMenuItemDanger' TargetType='Button' BasedOn='{StaticResource TrayMenuItem}'>
-    <Setter Property='Foreground' Value='{StaticResource Red}'/>
+    <Setter Property='Foreground' Value='#F87171'/>
     <Setter Property='Template'>
       <Setter.Value>
         <ControlTemplate TargetType='Button'>
-          <Border x:Name='bd' CornerRadius='6' Background='{TemplateBinding Background}'
+          <Border x:Name='bd' CornerRadius='7' Background='{TemplateBinding Background}'
                   Padding='{TemplateBinding Padding}' SnapsToDevicePixels='True'>
             <ContentPresenter HorizontalAlignment='{TemplateBinding HorizontalContentAlignment}'
                               VerticalAlignment='Center' TextElement.Foreground='{TemplateBinding Foreground}'/>
           </Border>
           <ControlTemplate.Triggers>
             <Trigger Property='IsMouseOver' Value='True'>
-              <Setter TargetName='bd' Property='Background' Value='#3A2030'/>
+              <Setter TargetName='bd' Property='Background' Value='#26EF4444'/>
             </Trigger>
             <Trigger Property='IsKeyboardFocused' Value='True'>
-              <Setter TargetName='bd' Property='Background' Value='#3A2030'/>
+              <Setter TargetName='bd' Property='Background' Value='#26EF4444'/>
             </Trigger>
             <Trigger Property='IsPressed' Value='True'>
-              <Setter TargetName='bd' Property='Background' Value='#4A263C'/>
+              <Setter TargetName='bd' Property='Background' Value='#38EF4444'/>
             </Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>

@@ -1,0 +1,1284 @@
+using Microsoft.Win32;
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+
+namespace LcdFusion.UI
+{
+    // Right slide-in drawer (320px) for single-screen content selection and contextual parameters.
+    internal sealed class EditDrawerView : Grid
+    {
+        private enum ContentTab { Builtin, Wallpaper, Local }
+
+        private static readonly string[] AccentSwatches =
+            { "#5E8BFF", "#38BDF8", "#34D399", "#FBBF24", "#F87171", "#E2E8F0" };
+
+        private readonly Button _tabBuiltin;
+        private readonly Button _tabWallpaper;
+        private readonly Button _tabLocal;
+        private readonly Grid _searchWrap;
+        private readonly TextBox _searchBox;
+        private readonly TextBlock _searchPlaceholder;
+        private readonly ScrollViewer _contentScroll;
+        private readonly StackPanel _contentHost;
+        private readonly TextBlock _errorBanner;
+        private readonly StackPanel _paramsHost;
+
+        private const int MaxConcurrentThumbDecoders = 3;
+
+        private readonly Dictionary<string, BitmapSource> _thumbCache =
+            new Dictionary<string, BitmapSource>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _failedThumbs =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, List<KeyValuePair<int, Border>>> _pendingThumbs =
+            new Dictionary<string, List<KeyValuePair<int, Border>>>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _inFlightThumbs =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Queue<string> _thumbDecodeQueue = new Queue<string>();
+        private int _gridGeneration;
+        internal Func<string, BitmapSource> _thumbDecoder = DecodeFileThumbOffThread;
+
+        private readonly DispatcherTimer _wpePropDebounce;
+        private readonly Dictionary<string, string> _pendingWpeProps =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private List<WallpaperPropertyDef> _pendingWpeDefs;
+
+        private ContentTab _activeTab = ContentTab.Builtin;
+        private ScreenViewModel _model;
+        private ContentEngine _engine;
+        private List<string> _recentLocalFiles = new List<string>();
+        private List<WallpaperEntry> _wallpapers;
+        private bool _scanningWallpapers;
+        private bool _wpePropsExpanded;
+
+        public event Action<string> SceneChanged;
+        public event Action<string, int> BrightnessChanged;
+        public event Action<string> RecentFileAdded;
+
+        public EditDrawerView()
+        {
+            Width = 320;
+            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 3-seg tabs
+            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // optional search box
+            RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // scrollable grid
+            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // contextual params
+
+            // Top 3-Segment Tab Bar
+            var tabBarBorder = new Border
+            {
+                Margin = new Thickness(14, 14, 14, 10),
+                Padding = new Thickness(3),
+                CornerRadius = new CornerRadius(10),
+                Background = UiIcons.FreezeBrush("#6605070B")
+            };
+            var tabGrid = new UniformGrid { Columns = 3 };
+            _tabBuiltin = MakeSegTab(Loc.T("tab.builtin"), ContentTab.Builtin);
+            _tabWallpaper = MakeSegTab(Loc.T("tab.wallpaper"), ContentTab.Wallpaper);
+            _tabLocal = MakeSegTab(Loc.T("tab.local"), ContentTab.Local);
+            tabGrid.Children.Add(_tabBuiltin);
+            tabGrid.Children.Add(_tabWallpaper);
+            tabGrid.Children.Add(_tabLocal);
+            tabBarBorder.Child = tabGrid;
+            Children.Add(tabBarBorder);
+
+            // Optional Search Box (shown only on Wallpaper tab when > 4 wallpapers)
+            _searchWrap = new Grid
+            {
+                Margin = new Thickness(14, 0, 14, 10),
+                Visibility = Visibility.Collapsed
+            };
+            _searchBox = new TextBox();
+            _searchPlaceholder = new TextBlock
+            {
+                Text = Loc.T("wpe.search"),
+                FontSize = 11.5,
+                Foreground = UiIcons.FreezeBrush("#64748B"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(10, 0, 10, 0),
+                IsHitTestVisible = false
+            };
+            _searchBox.TextChanged += delegate
+            {
+                _searchPlaceholder.Visibility = string.IsNullOrEmpty(_searchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
+                if (_activeTab == ContentTab.Wallpaper) RebuildContentGrid();
+            };
+            _searchWrap.Children.Add(_searchBox);
+            _searchWrap.Children.Add(_searchPlaceholder);
+            Grid.SetRow(_searchWrap, 1);
+            Children.Add(_searchWrap);
+
+            _wpePropDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
+            _wpePropDebounce.Tick += delegate
+            {
+                _wpePropDebounce.Stop();
+                FlushPendingWpeProps();
+            };
+
+            // Middle Scrollable Content Grid
+            _contentHost = new StackPanel();
+            _contentScroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Padding = new Thickness(14, 0, 10, 10),
+                Content = _contentHost
+            };
+            Grid.SetRow(_contentScroll, 2);
+            Children.Add(_contentScroll);
+
+            // Bottom Contextual Parameters Section
+            var paramsBorder = new Border
+            {
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(14, 12, 14, 14)
+            };
+            paramsBorder.SetResourceReference(Border.BorderBrushProperty, "BorderSoft");
+            var bottomWrap = new StackPanel();
+            _errorBanner = new TextBlock
+            {
+                FontSize = 11,
+                Foreground = UiIcons.FreezeBrush("#F87171"),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 8),
+                Visibility = Visibility.Collapsed
+            };
+            bottomWrap.Children.Add(_errorBanner);
+            _paramsHost = new StackPanel();
+            bottomWrap.Children.Add(_paramsHost);
+            paramsBorder.Child = bottomWrap;
+            Grid.SetRow(paramsBorder, 3);
+            Children.Add(paramsBorder);
+        }
+
+        private Button MakeSegTab(string label, ContentTab tab)
+        {
+            var btn = new Button { Content = label };
+            btn.SetResourceReference(StyleProperty, "SegTabBtn");
+            btn.Click += delegate
+            {
+                _activeTab = tab;
+                UpdateTabStyles();
+                RebuildContentGrid();
+            };
+            return btn;
+        }
+
+        public void Bind(ScreenViewModel model, ContentEngine engine, List<string> recentLocalFiles, bool autoSelectTab)
+        {
+            FlushPendingWpeProps();
+            _model = model;
+            _engine = engine;
+            _recentLocalFiles = recentLocalFiles ?? new List<string>();
+            _wpePropsExpanded = false;
+            ClearError();
+
+            if (autoSelectTab)
+            {
+                if (!string.IsNullOrEmpty(_searchBox.Text))
+                    _searchBox.Text = "";
+                if (_model != null && _engine != null)
+                {
+                    BackgroundKind bg = _engine.Scene(_model.ScreenKey).Background;
+                    if (bg == BackgroundKind.Wallpaper) _activeTab = ContentTab.Wallpaper;
+                    else if (bg == BackgroundKind.Image || bg == BackgroundKind.Gif || bg == BackgroundKind.Color) _activeTab = ContentTab.Local;
+                    else _activeTab = ContentTab.Builtin;
+                }
+            }
+
+            RefreshLabels();
+            UpdateTabStyles();
+            RebuildContentGrid();
+            RebuildParams();
+        }
+
+        public void Refresh()
+        {
+            RefreshLabels();
+            UpdateTabStyles();
+            RebuildContentGrid();
+            RebuildParams();
+        }
+
+        private void RefreshLabels()
+        {
+            _tabBuiltin.Content = Loc.T("tab.builtin");
+            _tabWallpaper.Content = Loc.T("tab.wallpaper");
+            _tabLocal.Content = Loc.T("tab.local");
+            _searchPlaceholder.Text = Loc.T("wpe.search");
+        }
+
+        private void UpdateTabStyles()
+        {
+            _tabBuiltin.SetResourceReference(StyleProperty, _activeTab == ContentTab.Builtin ? "SegTabBtnActive" : "SegTabBtn");
+            _tabWallpaper.SetResourceReference(StyleProperty, _activeTab == ContentTab.Wallpaper ? "SegTabBtnActive" : "SegTabBtn");
+            _tabLocal.SetResourceReference(StyleProperty, _activeTab == ContentTab.Local ? "SegTabBtnActive" : "SegTabBtn");
+        }
+
+        public void CancelPendingThumbDecodes()
+        {
+            _gridGeneration++;
+            PurgePendingThumbQueue();
+        }
+
+        private void PurgePendingThumbQueue()
+        {
+            _thumbDecodeQueue.Clear();
+            _pendingThumbs.Clear();
+        }
+
+        private void RebuildContentGrid()
+        {
+            _gridGeneration++;
+            PurgePendingThumbQueue();
+            _contentHost.Children.Clear();
+            _searchWrap.Visibility = Visibility.Collapsed;
+            if (_model == null || _engine == null) return;
+
+            if (_activeTab == ContentTab.Builtin)
+                BuildBuiltinGrid();
+            else if (_activeTab == ContentTab.Wallpaper)
+                BuildWallpaperGrid();
+            else
+                BuildLocalGrid();
+        }
+
+        // ---- Tab 1: Built-in Dashboards ---------------------------------------------
+
+        private void BuildBuiltinGrid()
+        {
+            LcdScene scene = _engine.Scene(_model.ScreenKey);
+            var grid = new UniformGrid { Columns = 2 };
+
+            for (int i = 0; i < DashboardRenderer.Presets.Length; i++)
+            {
+                DashboardPresetInfo preset = DashboardRenderer.Presets[i];
+                bool isActive = scene.Background == BackgroundKind.Dashboard &&
+                                string.Equals(scene.DashboardId, preset.Id, StringComparison.OrdinalIgnoreCase);
+
+                System.Drawing.Color thumbAccent = isActive
+                    ? scene.AccentColor
+                    : ParseSdColor(preset.DefaultAccentHex);
+
+                string cacheKey = "dash:" + preset.Id + ":" + thumbAccent.ToArgb();
+                BitmapSource thumb;
+                if (!_thumbCache.TryGetValue(cacheKey, out thumb))
+                {
+                    if (_thumbCache.Count > 128) _thumbCache.Clear();
+                    thumb = DashboardRenderer.RenderThumbnail(preset.Id, thumbAccent, 160, 96);
+                    _thumbCache[cacheKey] = thumb;
+                }
+
+                string presetId = preset.Id;
+                string defaultHex = preset.DefaultAccentHex;
+                grid.Children.Add(MakeThumbCard(preset.DisplayName, thumb, null, "#5E8BFF", isActive, delegate
+                {
+                    ClearError();
+                    DiscardPendingWpeProps();
+                    _engine.LoadDashboard(_model.ScreenKey, presetId);
+                    if (_engine.Scene(_model.ScreenKey).AccentColor.A == 0)
+                        _engine.Edit(_model.ScreenKey, s => s.AccentColor = ParseSdColor(defaultHex));
+                    NotifySceneChanged();
+                    RebuildContentGrid();
+                    RebuildParams();
+                }));
+            }
+
+            _contentHost.Children.Add(grid);
+        }
+
+        // ---- Tab 2: Wallpaper Engine ------------------------------------------------
+
+        private void BuildWallpaperGrid()
+        {
+            if (_wallpapers == null)
+            {
+                if (!_scanningWallpapers)
+                {
+                    _scanningWallpapers = true;
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        List<WallpaperEntry> found = WallpaperCatalog.DiscoverWorkshopWallpapers();
+                        Dispatcher.BeginInvoke(new Action(delegate
+                        {
+                            _wallpapers = found ?? new List<WallpaperEntry>();
+                            _scanningWallpapers = false;
+                            if (_activeTab == ContentTab.Wallpaper)
+                                RebuildContentGrid();
+                        }));
+                    });
+                }
+
+                _contentHost.Children.Add(new TextBlock
+                {
+                    Text = Loc.T("sum.scanning"),
+                    FontSize = 11.5,
+                    Foreground = UiIcons.FreezeBrush("#738096"),
+                    Margin = new Thickness(4, 16, 4, 8),
+                    HorizontalAlignment = HorizontalAlignment.Center
+                });
+                return;
+            }
+
+            if (_wallpapers.Count > 4)
+                _searchWrap.Visibility = Visibility.Visible;
+
+            string query = (_searchBox.Text ?? "").Trim();
+            LcdScene scene = _engine.Scene(_model.ScreenKey);
+            var grid = new UniformGrid { Columns = 2 };
+
+            int shown = 0;
+            for (int i = 0; i < _wallpapers.Count; i++)
+            {
+                WallpaperEntry entry = _wallpapers[i];
+                if (query.Length > 0 &&
+                    entry.DisplayTitle.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0 &&
+                    entry.Id.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    continue;
+                }
+
+                bool isActive = scene.Background == BackgroundKind.Wallpaper &&
+                                string.Equals(scene.MediaPath, entry.Directory, StringComparison.OrdinalIgnoreCase);
+                BitmapSource cachedThumb = TryGetCachedThumb(entry.PreviewPath);
+                string dir = entry.Directory;
+
+                grid.Children.Add(MakeThumbCard(entry.DisplayTitle, cachedThumb, cachedThumb == null ? entry.PreviewPath : null, "#38BDF8", isActive, delegate
+                {
+                    if (_engine.LoadWallpaper(_model.ScreenKey, dir))
+                    {
+                        ClearError();
+                        DiscardPendingWpeProps();
+                        _wpePropsExpanded = false;
+                        NotifySceneChanged();
+                        RebuildContentGrid();
+                        RebuildParams();
+                    }
+                    else
+                    {
+                        ShowError(string.IsNullOrEmpty(_engine.ResolvedWallpaperRendererPath())
+                            ? Loc.T("err.wpeNoRenderer")
+                            : Loc.T("err.wallpaper") + entry.DisplayTitle);
+                    }
+                }));
+                shown++;
+                if (shown >= 60) break;
+            }
+
+            // Trailing "+ Browse folder" dashed card
+            grid.Children.Add(MakeDashedActionCard(Loc.T("wpe.browseCard"), BrowseWallpaperFolder));
+            _contentHost.Children.Add(grid);
+
+            if (_wallpapers.Count == 0)
+            {
+                _contentHost.Children.Add(new TextBlock
+                {
+                    Text = Loc.T("wpe.empty"),
+                    FontSize = 11,
+                    Foreground = UiIcons.FreezeBrush("#64748B"),
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(4, 10, 4, 4)
+                });
+            }
+        }
+
+        private void BrowseWallpaperFolder()
+        {
+            if (_model == null || _engine == null) return;
+            using (var dlg = new System.Windows.Forms.FolderBrowserDialog())
+            {
+                dlg.Description = Loc.T("wpe.browseFolder");
+                if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
+                {
+                    if (_engine.LoadWallpaper(_model.ScreenKey, dlg.SelectedPath))
+                    {
+                        ClearError();
+                        DiscardPendingWpeProps();
+                        _wpePropsExpanded = false;
+                        NotifySceneChanged();
+                        RebuildContentGrid();
+                        RebuildParams();
+                    }
+                    else
+                    {
+                        ShowError(string.IsNullOrEmpty(_engine.ResolvedWallpaperRendererPath())
+                            ? Loc.T("err.wpeNoRenderer")
+                            : Loc.T("err.wallpaper") + dlg.SelectedPath);
+                    }
+                }
+            }
+        }
+
+        // ---- Tab 3: Local Images / GIFs / Pure Color --------------------------------
+
+        private void BuildLocalGrid()
+        {
+            LcdScene scene = _engine.Scene(_model.ScreenKey);
+            var grid = new UniformGrid { Columns = 2 };
+
+            // Pure solid color card
+            bool isSolid = scene.Background == BackgroundKind.Color;
+            string solidHex = string.Format("#{0:X2}{1:X2}{2:X2}", scene.BgColor.R, scene.BgColor.G, scene.BgColor.B);
+            grid.Children.Add(MakeThumbCard(Loc.T("local.pureDark"), null, null, isSolid ? solidHex : "#1E293B", isSolid, delegate
+            {
+                ClearError();
+                DiscardPendingWpeProps();
+                System.Drawing.Color curBg = _engine.Scene(_model.ScreenKey).BgColor;
+                System.Drawing.Color col = curBg.A == 0 ? System.Drawing.Color.FromArgb(11, 13, 18) : curBg;
+                _engine.LoadSolidColor(_model.ScreenKey, col);
+                NotifySceneChanged();
+                RebuildContentGrid();
+                RebuildParams();
+            }));
+
+            // Recent local files
+            for (int i = 0; i < _recentLocalFiles.Count; i++)
+            {
+                string filePath = _recentLocalFiles[i];
+                if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) continue;
+
+                bool isActive = (scene.Background == BackgroundKind.Image || scene.Background == BackgroundKind.Gif) &&
+                                string.Equals(scene.MediaPath, filePath, StringComparison.OrdinalIgnoreCase);
+                BitmapSource cachedThumb = TryGetCachedThumb(filePath);
+                string fileName = System.IO.Path.GetFileName(filePath);
+                string capturedPath = filePath;
+
+                grid.Children.Add(MakeThumbCard(fileName, cachedThumb, cachedThumb == null ? capturedPath : null, "#818CF8", isActive, delegate
+                {
+                    if (_engine.LoadMediaAuto(_model.ScreenKey, capturedPath))
+                    {
+                        ClearError();
+                        DiscardPendingWpeProps();
+                        NotifySceneChanged();
+                        RebuildContentGrid();
+                        RebuildParams();
+                    }
+                    else
+                    {
+                        ShowError(Loc.T("err.image") + fileName);
+                    }
+                }));
+            }
+
+            // Trailing "+ Pick file" dashed card (unified Image + GIF)
+            grid.Children.Add(MakeDashedActionCard(Loc.T("local.pickFile"), PickLocalFile));
+            _contentHost.Children.Add(grid);
+        }
+
+        private void PickLocalFile()
+        {
+            if (_model == null || _engine == null) return;
+            var dlg = new OpenFileDialog
+            {
+                Filter = Loc.T("local.mediaFilter")
+            };
+            if (dlg.ShowDialog() == true && !string.IsNullOrWhiteSpace(dlg.FileName))
+            {
+                if (_engine.LoadMediaAuto(_model.ScreenKey, dlg.FileName))
+                {
+                    ClearError();
+                    DiscardPendingWpeProps();
+                    if (RecentFileAdded != null) RecentFileAdded(dlg.FileName);
+                    NotifySceneChanged();
+                    RebuildContentGrid();
+                    RebuildParams();
+                }
+                else
+                {
+                    ShowError(Loc.T("err.image") + System.IO.Path.GetFileName(dlg.FileName));
+                }
+            }
+        }
+
+        // ---- Contextual Bottom Parameters -------------------------------------------
+
+        private void RebuildParams()
+        {
+            FlushPendingWpeProps();
+            _paramsHost.Children.Clear();
+            if (_model == null || _engine == null) return;
+
+            LcdScene scene = _engine.Scene(_model.ScreenKey);
+
+            // 1. Fit / Fill + Reset row (for Image / GIF / Wallpaper)
+            if (scene.HasTransformableMedia())
+            {
+                var row = MakeParamRow(Loc.T("prop.fit"));
+                var right = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+
+                var fillBtn = MakeMiniToggle(Loc.T("prop.fill"), scene.Fit == FitMode.Fill, delegate
+                {
+                    _engine.Edit(_model.ScreenKey, s => { s.Fit = FitMode.Fill; s.Scale = 1.0; s.PanX = 0; s.PanY = 0; });
+                    NotifySceneChanged();
+                    RebuildParams();
+                });
+                var fitBtn = MakeMiniToggle(Loc.T("prop.fitFull"), scene.Fit == FitMode.Fit, delegate
+                {
+                    _engine.Edit(_model.ScreenKey, s => { s.Fit = FitMode.Fit; s.Scale = 1.0; s.PanX = 0; s.PanY = 0; });
+                    NotifySceneChanged();
+                    RebuildParams();
+                });
+                var resetBtn = new Button
+                {
+                    Width = 26,
+                    Height = 26,
+                    Margin = new Thickness(4, 0, 0, 0),
+                    Content = UiIcons.CreateIcon(UiIcons.ResetCcw, 13.5)
+                };
+                resetBtn.SetResourceReference(StyleProperty, "GhostIconBtn");
+                UiIcons.ApplyFastTooltip(resetBtn, Loc.T("tip.reset"));
+                resetBtn.Click += delegate
+                {
+                    _engine.Edit(_model.ScreenKey, s => { s.Scale = 1.0; s.ScaleX = 1.0; s.ScaleY = 1.0; s.PanX = 0; s.PanY = 0; s.Rotation = 0; });
+                    NotifySceneChanged();
+                };
+
+                right.Children.Add(fillBtn);
+                right.Children.Add(fitBtn);
+                right.Children.Add(resetBtn);
+                Grid.SetColumn(right, 1);
+                row.Children.Add(right);
+                _paramsHost.Children.Add(row);
+            }
+
+            // 2. Accent / Solid Color swatches (for Dashboard or Solid Color)
+            if (scene.Background == BackgroundKind.Dashboard || scene.Background == BackgroundKind.Color)
+            {
+                bool isSolid = scene.Background == BackgroundKind.Color;
+                System.Drawing.Color currentCol = isSolid ? scene.BgColor : scene.AccentColor;
+
+                var row = MakeParamRow(Loc.T("prop.accent"));
+                var swatches = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+
+                for (int i = 0; i < AccentSwatches.Length; i++)
+                {
+                    string hex = AccentSwatches[i];
+                    System.Drawing.Color sdCol = ParseSdColor(hex);
+                    bool selected = currentCol.R == sdCol.R && currentCol.G == sdCol.G && currentCol.B == sdCol.B;
+                    swatches.Children.Add(MakeColorDot(hex, selected, delegate
+                    {
+                        _engine.Edit(_model.ScreenKey, s =>
+                        {
+                            if (isSolid) s.BgColor = sdCol;
+                            else s.AccentColor = sdCol;
+                        });
+                        NotifySceneChanged();
+                        RebuildContentGrid();
+                        RebuildParams();
+                    }));
+                }
+
+                // Custom color dot
+                var customDot = new Border
+                {
+                    Width = 17,
+                    Height = 17,
+                    Margin = new Thickness(5, 0, 0, 0),
+                    CornerRadius = new CornerRadius(9),
+                    BorderBrush = UiIcons.FreezeBrush("#45FFFFFF"),
+                    BorderThickness = new Thickness(1),
+                    Background = new LinearGradientBrush(
+                        (Color)ColorConverter.ConvertFromString("#5E8BFF"),
+                        (Color)ColorConverter.ConvertFromString("#F472B6"),
+                        45),
+                    Cursor = Cursors.Hand
+                };
+                UiIcons.ApplyFastTooltip(customDot, Loc.T("color.custom"));
+                customDot.MouseLeftButtonUp += delegate
+                {
+                    using (var cd = new System.Windows.Forms.ColorDialog { FullOpen = true, Color = currentCol })
+                    {
+                        if (cd.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                        {
+                            System.Drawing.Color picked = cd.Color;
+                            _engine.Edit(_model.ScreenKey, s =>
+                            {
+                                if (isSolid) s.BgColor = picked;
+                                else s.AccentColor = picked;
+                            });
+                            NotifySceneChanged();
+                            RebuildContentGrid();
+                            RebuildParams();
+                        }
+                    }
+                };
+                swatches.Children.Add(customDot);
+
+                Grid.SetColumn(swatches, 1);
+                row.Children.Add(swatches);
+                _paramsHost.Children.Add(row);
+            }
+
+            // 3. Inline Wallpaper Engine Custom Properties (ONLY when current WE wallpaper has properties)
+            if (scene.Background == BackgroundKind.Wallpaper && !string.IsNullOrEmpty(scene.MediaPath))
+            {
+                WallpaperEntry entry = WallpaperCatalog.TryLoadWallpaperDir(scene.MediaPath);
+                if (entry != null && entry.Properties.Count > 0)
+                {
+                    BuildInlineWallpaperProperties(scene, entry);
+                }
+            }
+
+            // 4. Hardware Brightness Slider (ONLY when model.SupportsBrightness == true!)
+            if (_model.SupportsBrightness)
+            {
+                var brGrid = new Grid { Margin = new Thickness(0, 6, 0, 0) };
+                brGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                brGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                brGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
+
+                var sunIcon = new Border
+                {
+                    Width = 22,
+                    Height = 22,
+                    Child = UiIcons.CreateIcon(UiIcons.Sun, 14, 1.8, UiIcons.FreezeBrush("#94A3B8")),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                UiIcons.ApplyFastTooltip(sunIcon, Loc.T("sl.brightness"));
+                brGrid.Children.Add(sunIcon);
+
+                var brValText = new TextBlock
+                {
+                    Text = _model.Brightness + "%",
+                    FontSize = 11.5,
+                    Foreground = UiIcons.FreezeBrush("#CBD5E1"),
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+
+                var slider = new Slider
+                {
+                    Minimum = 5,
+                    Maximum = 100,
+                    Value = Math.Max(5, Math.Min(100, _model.Brightness)),
+                    IsSnapToTickEnabled = true,
+                    TickFrequency = 1,
+                    Margin = new Thickness(8, 0, 8, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                slider.ValueChanged += delegate
+                {
+                    int val = (int)Math.Round(slider.Value);
+                    brValText.Text = val + "%";
+                    _model.Brightness = val;
+                    if (BrightnessChanged != null) BrightnessChanged(_model.ScreenKey, val);
+                };
+                Grid.SetColumn(slider, 1);
+                brGrid.Children.Add(slider);
+
+                Grid.SetColumn(brValText, 2);
+                brGrid.Children.Add(brValText);
+                _paramsHost.Children.Add(brGrid);
+            }
+        }
+
+        private void BuildInlineWallpaperProperties(LcdScene scene, WallpaperEntry entry)
+        {
+            var headerBtn = new Button
+            {
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(4, 4, 4, 4),
+                Margin = new Thickness(0, 4, 0, 2)
+            };
+            headerBtn.SetResourceReference(StyleProperty, "GhostIconBtn");
+
+            var hdrGrid = new Grid();
+            hdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            hdrGrid.Children.Add(new TextBlock
+            {
+                Text = Loc.T("prop.wpeParams"),
+                FontSize = 11.5,
+                Foreground = UiIcons.FreezeBrush("#94A3B8")
+            });
+            var chevron = new TextBlock
+            {
+                Text = _wpePropsExpanded ? "▴" : "▾",
+                FontSize = 11,
+                Foreground = UiIcons.FreezeBrush("#64748B")
+            };
+            Grid.SetColumn(chevron, 1);
+            hdrGrid.Children.Add(chevron);
+            headerBtn.Content = hdrGrid;
+
+            headerBtn.Click += delegate
+            {
+                _wpePropsExpanded = !_wpePropsExpanded;
+                RebuildParams();
+            };
+            _paramsHost.Children.Add(headerBtn);
+
+            if (!_wpePropsExpanded) return;
+
+            var scroll = new ScrollViewer
+            {
+                MaxHeight = 160,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Margin = new Thickness(0, 4, 0, 6)
+            };
+            var stack = new StackPanel();
+            List<WallpaperPropertyDef> defs = entry.Properties;
+
+            for (int i = 0; i < defs.Count; i++)
+            {
+                WallpaperPropertyDef def = defs[i];
+                string curVal;
+                if (!scene.WallpaperProps.TryGetValue(def.Key, out curVal))
+                    curVal = def.DefaultValue ?? "";
+
+                if (def.Type == "bool")
+                {
+                    bool isChecked = string.Equals(curVal, "true", StringComparison.OrdinalIgnoreCase) || curVal == "1";
+                    var cb = new CheckBox
+                    {
+                        Content = def.Label,
+                        IsChecked = isChecked,
+                        Margin = new Thickness(2, 4, 2, 4),
+                        FontSize = 11.5
+                    };
+                    string key = def.Key;
+                    cb.Checked += delegate { ApplySingleWpeProp(key, "true", defs); };
+                    cb.Unchecked += delegate { ApplySingleWpeProp(key, "false", defs); };
+                    stack.Children.Add(cb);
+                }
+                else if (def.Type == "slider")
+                {
+                    double num;
+                    if (!double.TryParse(curVal, NumberStyles.Float, CultureInfo.InvariantCulture, out num))
+                        num = def.Min;
+                    num = Math.Max(def.Min, Math.Min(def.Max, num));
+
+                    var label = new TextBlock
+                    {
+                        Text = def.Label + "  " + num.ToString("0.##", CultureInfo.InvariantCulture),
+                        FontSize = 11,
+                        Foreground = UiIcons.FreezeBrush("#94A3B8"),
+                        Margin = new Thickness(2, 4, 2, 2)
+                    };
+                    var sl = new Slider
+                    {
+                        Minimum = def.Min,
+                        Maximum = def.Max,
+                        Value = num,
+                        SmallChange = def.Step,
+                        LargeChange = def.Step * 5
+                    };
+                    string key = def.Key;
+                    string lbl = def.Label;
+                    sl.ValueChanged += delegate
+                    {
+                        string fmt = sl.Value.ToString("0.###", CultureInfo.InvariantCulture);
+                        label.Text = lbl + "  " + sl.Value.ToString("0.##", CultureInfo.InvariantCulture);
+                        QueueSingleWpeProp(key, fmt, defs);
+                    };
+                    stack.Children.Add(label);
+                    stack.Children.Add(sl);
+                }
+                else if (def.Type == "combo" && def.Options.Count > 0)
+                {
+                    stack.Children.Add(new TextBlock
+                    {
+                        Text = def.Label,
+                        FontSize = 11,
+                        Foreground = UiIcons.FreezeBrush("#94A3B8"),
+                        Margin = new Thickness(2, 4, 2, 2)
+                    });
+                    var combo = new ComboBox { Margin = new Thickness(0, 0, 0, 4) };
+                    int selIdx = 0;
+                    for (int oi = 0; oi < def.Options.Count; oi++)
+                    {
+                        combo.Items.Add(def.Options[oi].Label);
+                        if (string.Equals(def.Options[oi].Value, curVal, StringComparison.OrdinalIgnoreCase))
+                            selIdx = oi;
+                    }
+                    combo.SelectedIndex = selIdx;
+                    string key = def.Key;
+                    List<WallpaperPropertyOption> opts = def.Options;
+                    combo.SelectionChanged += delegate
+                    {
+                        if (combo.SelectedIndex >= 0 && combo.SelectedIndex < opts.Count)
+                            ApplySingleWpeProp(key, opts[combo.SelectedIndex].Value, defs);
+                    };
+                    stack.Children.Add(combo);
+                }
+                else if (def.Type == "textinput")
+                {
+                    stack.Children.Add(new TextBlock
+                    {
+                        Text = def.Label,
+                        FontSize = 11,
+                        Foreground = UiIcons.FreezeBrush("#94A3B8"),
+                        Margin = new Thickness(2, 4, 2, 2)
+                    });
+                    var tb = new TextBox { Text = curVal, Margin = new Thickness(0, 0, 0, 4) };
+                    string key = def.Key;
+                    tb.LostFocus += delegate { ApplySingleWpeProp(key, tb.Text ?? "", defs); };
+                    stack.Children.Add(tb);
+                }
+                else if (def.Type == "color")
+                {
+                    var row = MakeParamRow(def.Label);
+                    System.Drawing.Color parsed = ParseWpeColor(curVal);
+                    string hex = string.Format("#{0:X2}{1:X2}{2:X2}", parsed.R, parsed.G, parsed.B);
+                    string key = def.Key;
+                    var dot = MakeColorDot(hex, false, delegate
+                    {
+                        using (var cd = new System.Windows.Forms.ColorDialog { FullOpen = true, Color = parsed })
+                        {
+                            if (cd.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                            {
+                                string wire = string.Format(CultureInfo.InvariantCulture, "{0:0.###} {1:0.###} {2:0.###}",
+                                    cd.Color.R / 255.0, cd.Color.G / 255.0, cd.Color.B / 255.0);
+                                ApplySingleWpeProp(key, wire, defs);
+                                RebuildParams();
+                            }
+                        }
+                    });
+                    dot.HorizontalAlignment = HorizontalAlignment.Right;
+                    Grid.SetColumn(dot, 1);
+                    row.Children.Add(dot);
+                    stack.Children.Add(row);
+                }
+            }
+
+            var resetPropsBtn = new Button
+            {
+                Content = Loc.T("wpe.propsReset"),
+                FontSize = 11,
+                Padding = new Thickness(8, 4, 8, 4),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, 4, 0, 0)
+            };
+            resetPropsBtn.SetResourceReference(StyleProperty, "GhostIconBtn");
+            resetPropsBtn.Click += delegate
+            {
+                DiscardPendingWpeProps();
+                _engine.ResetWallpaperProperties(_model.ScreenKey, defs);
+                NotifySceneChanged();
+                RebuildParams();
+            };
+            stack.Children.Add(resetPropsBtn);
+
+            scroll.Content = stack;
+            _paramsHost.Children.Add(scroll);
+        }
+
+        private void ApplySingleWpeProp(string key, string value, List<WallpaperPropertyDef> defs)
+        {
+            _wpePropDebounce.Stop();
+            if (_model == null || _engine == null)
+            {
+                _pendingWpeProps.Clear();
+                _pendingWpeDefs = null;
+                return;
+            }
+            var batch = _pendingWpeProps.Count > 0
+                ? new Dictionary<string, string>(_pendingWpeProps, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            batch[key] = value;
+            _pendingWpeProps.Clear();
+            _pendingWpeDefs = null;
+            _engine.SetWallpaperProperties(_model.ScreenKey, batch, defs);
+            NotifySceneChanged();
+        }
+
+        private void QueueSingleWpeProp(string key, string value, List<WallpaperPropertyDef> defs)
+        {
+            _pendingWpeProps[key] = value;
+            _pendingWpeDefs = defs;
+            if (!_wpePropDebounce.IsEnabled)
+                _wpePropDebounce.Start();
+        }
+
+        private void DiscardPendingWpeProps()
+        {
+            _wpePropDebounce.Stop();
+            _pendingWpeProps.Clear();
+            _pendingWpeDefs = null;
+        }
+
+        public void FlushPendingWpeProps()
+        {
+            _wpePropDebounce.Stop();
+            if (_pendingWpeProps.Count == 0 || _model == null || _engine == null)
+            {
+                _pendingWpeProps.Clear();
+                _pendingWpeDefs = null;
+                return;
+            }
+            var batch = new Dictionary<string, string>(_pendingWpeProps, StringComparer.OrdinalIgnoreCase);
+            List<WallpaperPropertyDef> defs = _pendingWpeDefs;
+            _pendingWpeProps.Clear();
+            _pendingWpeDefs = null;
+            _engine.SetWallpaperProperties(_model.ScreenKey, batch, defs);
+            NotifySceneChanged();
+        }
+
+        // ---- Micro UI Factories -----------------------------------------------------
+
+        private Border MakeThumbCard(string title, BitmapSource thumb, string asyncFilePath, string fallbackHex, bool active, Action onClick)
+        {
+            var card = new Border
+            {
+                Margin = new Thickness(4),
+                Padding = new Thickness(6),
+                CornerRadius = new CornerRadius(12),
+                BorderThickness = new Thickness(1),
+                Cursor = Cursors.Hand
+            };
+            card.SetResourceReference(Border.BackgroundProperty, active ? "CardActiveBg" : "CardBg");
+            card.SetResourceReference(Border.BorderBrushProperty, active ? "AccentBorder" : "BorderSoft");
+
+            card.MouseEnter += delegate
+            {
+                if (!active)
+                {
+                    card.SetResourceReference(Border.BackgroundProperty, "CardHoverBg");
+                    card.SetResourceReference(Border.BorderBrushProperty, "BorderHover");
+                }
+            };
+            card.MouseLeave += delegate
+            {
+                if (!active)
+                {
+                    card.SetResourceReference(Border.BackgroundProperty, "CardBg");
+                    card.SetResourceReference(Border.BorderBrushProperty, "BorderSoft");
+                }
+            };
+            card.MouseLeftButtonUp += delegate { if (onClick != null) onClick(); };
+
+            var stack = new StackPanel();
+            var previewBox = new Border
+            {
+                Height = 62,
+                CornerRadius = new CornerRadius(8),
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            RenderOptions.SetBitmapScalingMode(previewBox, BitmapScalingMode.HighQuality);
+
+            if (thumb != null)
+            {
+                ApplyThumbBrush(previewBox, thumb);
+            }
+            else
+            {
+                Color c = (Color)ColorConverter.ConvertFromString(string.IsNullOrEmpty(fallbackHex) ? "#5E8BFF" : fallbackHex);
+                previewBox.Background = new RadialGradientBrush(Color.FromArgb(115, c.R, c.G, c.B), (Color)ColorConverter.ConvertFromString("#090C14"));
+                previewBox.Child = new Ellipse
+                {
+                    Width = 10,
+                    Height = 10,
+                    Fill = new SolidColorBrush(c),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                if (!string.IsNullOrWhiteSpace(asyncFilePath))
+                    QueueAsyncThumbDecode(asyncFilePath, previewBox, _gridGeneration);
+            }
+            stack.Children.Add(previewBox);
+
+            stack.Children.Add(new TextBlock
+            {
+                Text = title ?? "",
+                FontSize = 11.5,
+                Foreground = UiIcons.FreezeBrush("#E2E8F0"),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                HorizontalAlignment = HorizontalAlignment.Center
+            });
+
+            card.Child = stack;
+            return card;
+        }
+
+        private static void ApplyThumbBrush(Border previewBox, BitmapSource thumb)
+        {
+            var brush = new ImageBrush(thumb) { Stretch = Stretch.UniformToFill };
+            brush.Freeze();
+            previewBox.Background = brush;
+            previewBox.Child = null;
+        }
+
+        private Border MakeDashedActionCard(string label, Action onClick)
+        {
+            var container = new Grid
+            {
+                Margin = new Thickness(4),
+                MinHeight = 92,
+                Cursor = Cursors.Hand
+            };
+
+            var dashRect = new Rectangle
+            {
+                RadiusX = 12,
+                RadiusY = 12,
+                Stroke = UiIcons.FreezeBrush("#24FFFFFF"),
+                StrokeThickness = 1,
+                StrokeDashArray = new DoubleCollection { 4, 3 },
+                Fill = Brushes.Transparent
+            };
+            container.Children.Add(dashRect);
+
+            var txt = new TextBlock
+            {
+                Text = label,
+                FontSize = 11.5,
+                Foreground = UiIcons.FreezeBrush("#94A3B8"),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextAlignment = TextAlignment.Center,
+                Margin = new Thickness(8)
+            };
+            container.Children.Add(txt);
+
+            container.MouseEnter += delegate
+            {
+                dashRect.Stroke = UiIcons.FreezeBrush("#55FFFFFF");
+                txt.Foreground = UiIcons.FreezeBrush("#ECF0F8");
+            };
+            container.MouseLeave += delegate
+            {
+                dashRect.Stroke = UiIcons.FreezeBrush("#24FFFFFF");
+                txt.Foreground = UiIcons.FreezeBrush("#94A3B8");
+            };
+            container.MouseLeftButtonUp += delegate { if (onClick != null) onClick(); };
+
+            return new Border { Child = container };
+        }
+
+        private static Grid MakeParamRow(string label)
+        {
+            var g = new Grid { Margin = new Thickness(0, 4, 0, 4) };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.Children.Add(new TextBlock
+            {
+                Text = label,
+                FontSize = 11.5,
+                Foreground = UiIcons.FreezeBrush("#94A3B8"),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            return g;
+        }
+
+        private static Button MakeMiniToggle(string text, bool active, Action onClick)
+        {
+            var btn = new Button
+            {
+                Content = text,
+                FontSize = 11.5,
+                Padding = new Thickness(9, 4, 9, 4),
+                Margin = new Thickness(3, 0, 0, 0)
+            };
+            btn.SetResourceReference(StyleProperty, active ? "GhostToggleBtn" : "GhostIconBtn");
+            btn.Click += delegate { if (onClick != null) onClick(); };
+            return btn;
+        }
+
+        private static Border MakeColorDot(string hex, bool selected, Action onClick)
+        {
+            var dot = new Border
+            {
+                Width = selected ? 18 : 16,
+                Height = selected ? 18 : 16,
+                Margin = new Thickness(5, 0, 0, 0),
+                CornerRadius = new CornerRadius(9),
+                Background = UiIcons.FreezeBrush(hex),
+                BorderBrush = selected ? Brushes.White : Brushes.Transparent,
+                BorderThickness = new Thickness(selected ? 2 : 0),
+                Cursor = Cursors.Hand
+            };
+            dot.MouseLeftButtonUp += delegate { if (onClick != null) onClick(); };
+            return dot;
+        }
+
+        private BitmapSource TryGetCachedThumb(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            BitmapSource cached;
+            return _thumbCache.TryGetValue(path, out cached) ? cached : null;
+        }
+
+        internal void QueueAsyncThumbDecode(string path, Border targetBox, int gen)
+        {
+            if (string.IsNullOrWhiteSpace(path) || targetBox == null || gen != _gridGeneration || _failedThumbs.Contains(path))
+                return;
+            BitmapSource cached;
+            if (_thumbCache.TryGetValue(path, out cached))
+            {
+                ApplyThumbBrush(targetBox, cached);
+                return;
+            }
+            List<KeyValuePair<int, Border>> waiters;
+            if (_pendingThumbs.TryGetValue(path, out waiters))
+            {
+                PruneStaleWaiters(waiters);
+                waiters.Add(new KeyValuePair<int, Border>(gen, targetBox));
+                if (!_inFlightThumbs.Contains(path))
+                    PumpThumbDecodeQueue();
+                return;
+            }
+            waiters = new List<KeyValuePair<int, Border>> { new KeyValuePair<int, Border>(gen, targetBox) };
+            _pendingThumbs[path] = waiters;
+            if (!_inFlightThumbs.Contains(path))
+                _thumbDecodeQueue.Enqueue(path);
+            PumpThumbDecodeQueue();
+        }
+
+        private void PruneStaleWaiters(List<KeyValuePair<int, Border>> waiters)
+        {
+            for (int i = waiters.Count - 1; i >= 0; i--)
+            {
+                if (waiters[i].Key != _gridGeneration)
+                    waiters.RemoveAt(i);
+            }
+        }
+
+        private bool HasCurrentGenWaiter(List<KeyValuePair<int, Border>> waiters)
+        {
+            if (waiters == null) return false;
+            for (int i = 0; i < waiters.Count; i++)
+            {
+                if (waiters[i].Key == _gridGeneration)
+                    return true;
+            }
+            return false;
+        }
+
+        private void PumpThumbDecodeQueue()
+        {
+            if (Dispatcher.HasShutdownStarted) return;
+            while (_inFlightThumbs.Count < MaxConcurrentThumbDecoders && _thumbDecodeQueue.Count > 0)
+            {
+                string nextPath = _thumbDecodeQueue.Dequeue();
+                if (_inFlightThumbs.Contains(nextPath))
+                    continue;
+                List<KeyValuePair<int, Border>> waiters;
+                if (!_pendingThumbs.TryGetValue(nextPath, out waiters) || !HasCurrentGenWaiter(waiters))
+                {
+                    _pendingThumbs.Remove(nextPath);
+                    continue;
+                }
+
+                _inFlightThumbs.Add(nextPath);
+                string capturedPath = nextPath;
+                Func<string, BitmapSource> decoder = _thumbDecoder ?? DecodeFileThumbOffThread;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    BitmapSource decoded = null;
+                    try { decoded = decoder(capturedPath); }
+                    catch { decoded = null; }
+
+                    if (Dispatcher.HasShutdownStarted) return;
+                    try
+                    {
+                        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
+                        {
+                            _inFlightThumbs.Remove(capturedPath);
+                            OnThumbDecoded(capturedPath, decoded);
+                            PumpThumbDecodeQueue();
+                        }));
+                    }
+                    catch { }
+                });
+            }
+        }
+
+        private void OnThumbDecoded(string path, BitmapSource decoded)
+        {
+            List<KeyValuePair<int, Border>> targets;
+            if (_pendingThumbs.TryGetValue(path, out targets))
+                _pendingThumbs.Remove(path);
+
+            if (decoded == null)
+            {
+                if (_failedThumbs.Count > 256) _failedThumbs.Clear();
+                _failedThumbs.Add(path);
+                return;
+            }
+            if (_thumbCache.Count > 160) _thumbCache.Clear();
+            _thumbCache[path] = decoded;
+            if (targets != null)
+            {
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    if (targets[i].Key == _gridGeneration && targets[i].Value != null)
+                        ApplyThumbBrush(targets[i].Value, decoded);
+                }
+            }
+        }
+
+        private static BitmapSource DecodeFileThumbOffThread(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
+            try
+            {
+                var bi = new BitmapImage();
+                bi.BeginInit();
+                bi.CacheOption = BitmapCacheOption.OnLoad;
+                bi.DecodePixelWidth = 160;
+                bi.UriSource = new Uri(path, UriKind.Absolute);
+                bi.EndInit();
+                bi.Freeze();
+                return bi;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private void ShowError(string msg)
+        {
+            _errorBanner.Text = msg ?? "";
+            _errorBanner.Visibility = string.IsNullOrEmpty(msg) ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        private void ClearError()
+        {
+            _errorBanner.Text = "";
+            _errorBanner.Visibility = Visibility.Collapsed;
+        }
+
+        private void NotifySceneChanged()
+        {
+            if (_model != null && SceneChanged != null) SceneChanged(_model.ScreenKey);
+        }
+
+        private static System.Drawing.Color ParseSdColor(string hex)
+        {
+            Color c = (Color)ColorConverter.ConvertFromString(hex);
+            return System.Drawing.Color.FromArgb(c.A, c.R, c.G, c.B);
+        }
+
+        private static System.Drawing.Color ParseWpeColor(string raw)
+        {
+            if (!string.IsNullOrWhiteSpace(raw))
+            {
+                string[] parts = raw.Trim().Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries);
+                double r, g, b;
+                if (parts.Length >= 3 &&
+                    double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out r) &&
+                    double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out g) &&
+                    double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out b))
+                {
+                    if (r <= 1.0 && g <= 1.0 && b <= 1.0) { r *= 255.0; g *= 255.0; b *= 255.0; }
+                    return System.Drawing.Color.FromArgb(255,
+                        Math.Max(0, Math.Min(255, (int)Math.Round(r))),
+                        Math.Max(0, Math.Min(255, (int)Math.Round(g))),
+                        Math.Max(0, Math.Min(255, (int)Math.Round(b))));
+                }
+            }
+            return System.Drawing.Color.FromArgb(94, 139, 255);
+        }
+    }
+}

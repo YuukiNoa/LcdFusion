@@ -16,17 +16,16 @@ LCD Fusion talks directly to the USB displays found on **Valkyrie** (Myth.Cool /
 
 ## Features
 
-- **Per‑screen editor** — configure Valkyrie, BoWei, and Thermalright LCDs independently (each with its own background, layers, transforms, and screen orientation).
-- **Rich backgrounds** — static image, animated GIF, **Wallpaper Engine dynamic wallpapers (`scene`, `video`, `web`)**, solid color, or none, with **rotation (any angle), mirror, zoom, `Fit` / `Fill` / `Stretch` (independent X/Y scaling and edge/corner drag), and free drag‑to‑pan**.
-- **Settings & power / iGPU optimization** — dedicated **Settings** dialog supporting **Render GPU selection** on multi‑GPU PCs (Vulkan / WebView2 / Media Foundation), **PC display‑off behavior** (`Run normally`, `Pause` closing the wallpaper renderer to 0% GPU/VRAM while keeping the last frozen frame on every LCD, or `Stop`, with auto‑resume on wake), and live‑applied **wallpaper FPS cap (`Default / 24 / 20 / 15 / 10 FPS`)** & **render resolution scaling (`100% / 75% / 60% / 50%`)** while keeping text/sensor overlays at 100% native panel sharpness.
+- **Multi‑screen gallery & Focus Edit Mode** — ultra‑minimalist dark gallery overview with live screen previews, green/red power LED dots, adaptive full‑stage card sizing for 1–2 screens, and vertical scrolling for 3+ screens. Click any screen to enter **Focus Edit Mode** with animated transitions, 90° rotation, circular waterblock mask preview, drag‑to‑pan / scroll‑to‑zoom, and a slide‑in right drawer.
+- **Built‑in dashboards & rich backgrounds** — choose from **4 built‑in adaptive hardware telemetry dashboards** (*Glacier Dual Ring*, *Minimal Swiss Typography*, *Cyber HUD*, *Zen Clock*) with customizable accent colors, or use static images, animated GIFs, and **Wallpaper Engine dynamic wallpapers (`scene`, `video`, `web`)** with `Fit` / `Fill` / `Stretch` and live pan/zoom transforms.
+- **Settings drawer & power / iGPU optimization** — slide‑in **Settings** drawer supporting **Render GPU selection** on multi‑GPU PCs (Vulkan / WebView2 / Media Foundation), **PC display‑off behavior** (`Run normally`, `Pause` closing the wallpaper renderer to 0% GPU/VRAM while keeping the last frozen frame on every LCD, or `Stop`, with auto‑resume on wake), and live‑applied **wallpaper FPS cap (`Default / 24 / 20 / 15 / 10 FPS`)** & **render resolution scaling (`100% / 75% / 60% / 50%`)**.
 - **Valkyrie multi‑panel & BoWei support** — automatic/manual Valkyrie panel timing selection (`360×960`, `320×240`), plus native BoWei (`Vk-Copl-08`) `480×480` streaming with brightness control.
-- **Layers** — movable text and **sensor widgets** (CPU/GPU temperature, load, clocks, power, GPU HotSpot / memory clock / fan %, RAM, clock, date) that you can drop **on top of any background**, each with its own size, rotation, and color. Drag on the live preview to position them.
-- **Live sensors, self‑contained** — reads CPU/GPU/RAM metrics via the bundled [LibreHardwareMonitorLib](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (with HWiNFO shared memory and WMI fallbacks); no external monitoring tool required.
-- **Profiles** — save complete multi‑screen layouts (images/GIFs embedded; wallpaper paths & custom properties persisted). The last session is restored automatically on the next launch.
-- **Streaming on by default**, remembered per profile/session.
-- **Launch at Windows startup** (optional) and **minimize to the system tray** (pauses preview rendering while continuing to stream).
+- **Live sensors, self‑contained & smoothed** — reads CPU/GPU/RAM metrics via the bundled [LibreHardwareMonitorLib](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (with HWiNFO shared memory and WMI fallbacks); applies **3‑sample median + EMA smoothing** to eliminate instantaneous CPU boost spikes and pushes synchronized `1500 ms` snapshots to both built‑in dashboards and Wallpaper Engine `web` wallpapers (`window.lcdFusionSensors`).
+- **Silent auto‑save & session restore** — all edits auto‑save seamlessly (debounced) to `%APPDATA%\LcdFusion\last-session.xml` and restore automatically on next launch.
+- **Streaming on by default**, remembered per session.
+- **Launch at Windows startup** (optional) and **minimize to a clean system tray menu** (pauses preview rendering while continuing to stream).
 - **Multilingual UI** — Italiano / English / Deutsch / **简体中文**, switchable at runtime.
-- **Refined dark UI**, native x64 build with zero extra NuGet runtime bloat.
+- **Refined obsidian dark UI**, native x64 build with zero extra UI NuGet bloat.
 
 ## Supported hardware
 
@@ -105,11 +104,12 @@ MainWindow ──> ContentEngine ──> ValkyrieDirectService     (HID init + b
                                      └─> wpe-renderer.exe  (optional GPL-2.0 child process)
 ```
 
-- **`ContentEngine`** holds one `LcdScene` per screen (`Valkyrie`, `BoWei`, `Thermalright`), composites the active `IBackgroundSource` (`StaticImageSource`, `GifState`, or `WallpaperFrameSource`) with sensor/text overlays at the panel’s native resolution on a worker thread, and pushes frames to the device services. It also drives the live preview and forwards sensor snapshots to dynamic wallpapers.
+- **`ContentEngine`** holds one `LcdScene` per screen (both legacy Valkyrie / BoWei / Thermalright and dynamic drivers), composites the active `IBackgroundSource` (`StaticImageSource`, `GifState`, `WallpaperFrameSource`, or `DashboardRenderer`) at the panel’s native resolution on a worker thread, and pushes frames to the device services. It also drives the viewport‑aware multi‑screen preview pool and forwards smoothed sensor snapshots to dynamic `web` wallpapers.
+- **`DashboardRenderer`** renders the 4 built‑in adaptive hardware dashboards (pure GDI+, automatically adapting to square, circular, tall portrait, and ultra‑wide strip screens).
 - **`*DirectService`** classes own one USB protocol each. They expose a simple “show this frame” API and run their own streaming loop.
 - **`WallpaperCatalog` & `WallpaperRendererIpc`** discover Steam Workshop (`431960`) / local Wallpaper Engine projects, parse `project.json` user properties, manage the de‑elevated renderer child process (Shell token + Job Object + exponential‑backoff crash recovery), and read tear‑free frames from double‑buffered shared memory.
-- **`SensorService`** reads CPU/GPU/RAM values (LibreHardwareMonitor first, then a running HWiNFO shared‑memory block or OHM/LHM WMI as fallbacks), including CPU name, per‑core load averaging, package/PPT power, GPU HotSpot, memory clock, and fan percentage.
-- **`Theme.cs`** is the dark design system (a XAML `ResourceDictionary` parsed at startup); **`Loc.cs`** is the string table (`it` / `en` / `de` / `zh`); **`ProfileService.cs`** serializes scenes (with embedded images/GIFs and wallpaper property overrides) to XML.
+- **`SensorService`** reads CPU/GPU/RAM values (LibreHardwareMonitor first, then a running HWiNFO shared‑memory block or OHM/LHM WMI as fallbacks), applies Median‑of‑3 + EMA smoothing and sanity bounds, and serves synchronized `1500 ms` readings to both built‑in dashboards and `web` wallpapers.
+- **`UI/` (`OverviewStageView`, `FocusStageView`, `EditDrawerView`, `SettingsDrawerView`, `UiIcons`)** implements the single‑window gallery + Focus Edit Mode + slide‑in drawer interface; **`Theme.cs`** is the obsidian dark design system; **`Loc.cs`** is the string table (`it` / `en` / `de` / `zh`); **`ProfileService.cs`** persists sessions, dashboard settings, circular masks, and wallpaper property overrides to XML.
 
 ### Protocol notes
 
@@ -149,10 +149,14 @@ If you have a panel but can’t capture it, open an issue with the `VID:PID`, a 
 LcdFusion/                        # main application (.NET Framework 4.8, x64)
   LcdFusion.csproj                # SDK-style project (net48, x64, WPF + WinForms)
   app.manifest, app.ico           # UAC elevation manifest + icon
-  MainWindow.cs                   # WPF UI, preview editor, settings, wallpaper & property dialogs
-  Theme.cs                        # dark design system (XAML resource dictionary)
+  MainWindow.cs                   # WPF window shell, stage transitions, tray host & auto-save orchestration
+  TrayMenuWindow.cs               # minimal frameless system tray menu
+  Theme.cs                        # obsidian dark design system (XAML resource dictionary)
   Loc.cs                          # i18n string tables (it / en / de / zh)
-  ContentEngine.cs                # multi-screen scene model, Fit/Fill/Stretch, display-off & perf controls, frame pushing
+  DashboardRenderer.cs            # 4 built-in adaptive hardware telemetry dashboards (pure GDI+)
+  ContentEngine.cs                # multi-screen scene model, sensor loop, display-off & perf controls
+  ContentEngine.Dynamic.cs        # dynamic driver slots & viewport-aware multi-screen preview pool
+  UI/                             # OverviewStageView, FocusStageView, EditDrawerView, SettingsDrawerView, UiIcons, ScreenViewModel
   BackgroundSource.cs             # IBackgroundSource (StaticImageSource, GifState)
   GpuCatalog.cs                   # DXGI GPU adapter enumeration & renderer GPU payload resolution
   WallpaperCatalog.cs             # Steam Workshop (431960) & project.json scanner
@@ -160,12 +164,13 @@ LcdFusion/                        # main application (.NET Framework 4.8, x64)
   ValkyrieDirectService.cs        # Valkyrie HID + bulk UYVY multi-panel driver
   BoWeiDirectService.cs           # BoWei WinUSB BGR565-LE driver (480x480 + brightness)
   ThermalrightDirectService.cs    # Thermalright WinUSB JPEG driver (1920x462)
-  SensorService.cs                # CPU/GPU/RAM sensors (LibreHardwareMonitor + HWiNFO/WMI)
-  ProfileService.cs               # profile + settings persistence (XML, embedded media, wallpaper props)
+  SensorService.cs                # CPU/GPU/RAM sensors + Median-of-3/EMA smoother (LHM + HWiNFO/WMI)
+  ProfileService.cs               # session + settings persistence (XML, embedded media, dashboard & wallpaper props)
   AutoStartService.cs             # launch-at-logon (Scheduled Task)
   ProductCatalog.cs               # supported hardware & Valkyrie panel catalog
   DeviceService.cs, VendorService.cs
   licenses/                       # third-party license texts
+LcdFusion.Tests/                  # automated unit & WPF STA UI regression test suite
 protocol/
   ValkyrieHidInitializer.cs       # Valkyrie HID init & panel timing probe
 tools/

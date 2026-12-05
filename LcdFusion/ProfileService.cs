@@ -37,6 +37,9 @@ namespace LcdFusion
         public double ScaleY = 1.0;
         public double PanX, PanY;
         public int Fit;
+        public string DashboardId = "glacier-ring";
+        public int AccentColorArgb;
+        public bool RoundMask;
         public List<OverlayData> Overlays = new List<OverlayData>();
     }
 
@@ -54,6 +57,7 @@ namespace LcdFusion
         public int Brightness = 100;
         public string PanelKey = "";
         public string ManualModelId = "";
+        public bool RoundMask;
     }
 
     public sealed class ProfileData
@@ -156,7 +160,28 @@ namespace LcdFusion
         public int WallpaperMaxFps = 0;           // 0 = per-screen default; otherwise 10/15/20/24/30
         public int WallpaperRenderScale = 100;    // 100 / 75 / 60 / 50 (%)
         public List<int> RecentColors = new List<int>();
+        public List<string> RecentLocalFiles = new List<string>();
         public List<ScreenSettingEntry> ScreenSettings = new List<ScreenSettingEntry>();
+
+        public void AddRecentLocalFile(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            if (RecentLocalFiles == null) RecentLocalFiles = new List<string>();
+            RecentLocalFiles.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
+            RecentLocalFiles.Insert(0, path);
+            if (RecentLocalFiles.Count > 8)
+                RecentLocalFiles.RemoveRange(8, RecentLocalFiles.Count - 8);
+        }
+
+        public bool GetRoundMask(string screenKey)
+        {
+            return GetOrCreateScreenSetting(screenKey).RoundMask;
+        }
+
+        public void SetRoundMask(string screenKey, bool roundMask)
+        {
+            GetOrCreateScreenSetting(screenKey).RoundMask = roundMask;
+        }
 
         public ScreenSettingEntry GetOrCreateScreenSetting(string screenKey)
         {

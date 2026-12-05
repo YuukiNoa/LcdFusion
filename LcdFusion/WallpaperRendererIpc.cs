@@ -908,7 +908,7 @@ namespace LcdFusion
         private readonly string _rendererExe;
         private readonly string _wallpaperDir;
         private readonly string _assetsDir;
-        private readonly ScreenId _screen;
+        private readonly string _screenTag;
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private readonly Stopwatch _healthyWatch = new Stopwatch();
@@ -957,8 +957,13 @@ namespace LcdFusion
         private bool _firstSensorsLogged;
 
         public WallpaperFrameSource(ScreenId screen, string rendererExe, string wallpaperDir, string assetsDir, int width, int height, int fps, Dictionary<string, object> initialProps = null, Dictionary<string, object> gpuSelection = null)
+            : this(screen.ToString(), rendererExe, wallpaperDir, assetsDir, width, height, fps, initialProps, gpuSelection)
         {
-            _screen = screen;
+        }
+
+        public WallpaperFrameSource(string screenTag, string rendererExe, string wallpaperDir, string assetsDir, int width, int height, int fps, Dictionary<string, object> initialProps = null, Dictionary<string, object> gpuSelection = null)
+        {
+            _screenTag = string.IsNullOrWhiteSpace(screenTag) ? "Screen" : screenTag.Trim();
             _rendererExe = rendererExe ?? "";
             _wallpaperDir = wallpaperDir ?? "";
             _assetsDir = assetsDir ?? "";
@@ -1052,7 +1057,7 @@ namespace LcdFusion
                             }
                             catch { }
                         }
-                        AppLogger.Warn("WpeIpc:" + _screen, string.Format(
+                        AppLogger.Warn("WpeIpc:" + _screenTag, string.Format(
                             "STALL 10s with 0 frames! gen={0} childPid={1} mode={2} ready={3} fatal={4} errCode='{5}' err='{6}' hasExited={7} shmSeq={8} shmState={9} ctx=({10})",
                             _generation, _child.ProcessId, _launchMode, _readyReceived, _fatalProtocolError,
                             _lastErrorCode ?? "", _lastError ?? "", _child.HasExited, shmSeq, shmState,
@@ -1074,7 +1079,7 @@ namespace LcdFusion
                         if (shmSeq == 0)
                         {
                             int hungPid = _child.ProcessId;
-                            AppLogger.Error("WpeIpc:" + _screen, string.Format(
+                            AppLogger.Error("WpeIpc:" + _screenTag, string.Format(
                                 "WATCHDOG: Child hung >{0}ms with 0 frames (gen={1} pid={2} ready={3} errCode='{4}'). Killing and scheduling restart.",
                                 StartupStallTimeoutMs, _generation, hungPid, _readyReceived, _lastErrorCode ?? ""));
                             KillAndDetachChildLocked();
@@ -1300,7 +1305,7 @@ namespace LcdFusion
                     if (!_firstFrameLogged)
                     {
                         _firstFrameLogged = true;
-                        AppLogger.Info("WpeFrame:" + _screen, string.Format(
+                        AppLogger.Info("WpeFrame:" + _screenTag, string.Format(
                             "First SHM frame gen={0} pid={1} seq={2} size={3}x{4} allBlack={5} maxRgb={6} avgLuma={7} elapsedMs={8} ctx=({9})",
                             _generation, _child != null ? _child.ProcessId : 0, seq, w, h, allBlack, maxRgb, avgLuma, elapsed,
                             AppLogger.DescribeSessionContext()));
@@ -1308,14 +1313,14 @@ namespace LcdFusion
                     if (!allBlack)
                     {
                         _nonBlackFrameLogged = true;
-                        AppLogger.Info("WpeFrame:" + _screen, string.Format(
+                        AppLogger.Info("WpeFrame:" + _screenTag, string.Format(
                             "First NON-BLACK SHM frame gen={0} pid={1} seq={2} maxRgb={3} avgLuma={4} elapsedMs={5}",
                             _generation, _child != null ? _child.ProcessId : 0, seq, maxRgb, avgLuma, elapsed));
                     }
                     else if (!_blackStreakWarnLogged && elapsed >= 10000)
                     {
                         _blackStreakWarnLogged = true;
-                        AppLogger.Warn("WpeFrame:" + _screen, string.Format(
+                        AppLogger.Warn("WpeFrame:" + _screenTag, string.Format(
                             "STILL ALL-BLACK SHM frames after 10s! gen={0} pid={1} seq={2} maxRgb={3} avgLuma={4} ctx=({5})",
                             _generation, _child != null ? _child.ProcessId : 0, seq, maxRgb, avgLuma,
                             AppLogger.DescribeSessionContext()));
@@ -1384,21 +1389,21 @@ namespace LcdFusion
             _child = child;
             _isDeElevated = child.IsDeElevated;
             _launchMode = child.LaunchMode;
-            AppLogger.Info("WpeIpc:" + _screen, string.Format(
+            AppLogger.Info("WpeIpc:" + _screenTag, string.Format(
                 "Started child gen={0} pid={1} mode={2} deElevated={3} size={4}x{5} fps={6} fit={7} paused={8} shm='{9}' dir='{10}'",
                 gen, child.ProcessId, child.LaunchMode, child.IsDeElevated, _width, _height, _fps, _fit, _paused, _shmName, _wallpaperDir));
 
             var stdoutThread = new Thread(() => ReadStdoutLoop(child, gen))
             {
                 IsBackground = true,
-                Name = "WPE-Stdout-" + _screen + "-" + gen
+                Name = "WPE-Stdout-" + _screenTag + "-" + gen
             };
             stdoutThread.Start();
 
             var stderrThread = new Thread(() => ReadStderrLoop(child, gen))
             {
                 IsBackground = true,
-                Name = "WPE-Stderr-" + _screen + "-" + gen
+                Name = "WPE-Stderr-" + _screenTag + "-" + gen
             };
             stderrThread.Start();
 
@@ -1459,7 +1464,7 @@ namespace LcdFusion
             if (_disposed || _child == null) return;
             int pid = _child.ProcessId;
             int exitCode = _child.ExitCode;
-            AppLogger.Warn("WpeIpc:" + _screen, string.Format(
+            AppLogger.Warn("WpeIpc:" + _screenTag, string.Format(
                 "Child exited unexpectedly: gen={0} pid={1} exitCode={2} (0x{2:X}) fatal={3} ready={4} lastSeq={5}",
                 _generation, pid, exitCode, _fatalProtocolError, _readyReceived, _lastSeq));
             try { _child.Dispose(); } catch { }
@@ -1486,7 +1491,7 @@ namespace LcdFusion
                 _nextRestartMs = _clock.ElapsedMilliseconds + delayMs;
                 _lastErrorCode = "RENDERER_RESTARTING";
                 _lastError = Loc.T("err.wpeRestarting", exitCode, _consecutiveCrashes, MaxConsecutiveRestarts);
-                AppLogger.Warn("WpeIpc:" + _screen, string.Format(
+                AppLogger.Warn("WpeIpc:" + _screenTag, string.Format(
                     "Scheduling restart {0}/{1} in {2}ms (exitCode={3}, extra='{4}')",
                     _consecutiveCrashes, MaxConsecutiveRestarts, delayMs, exitCode, extraError ?? ""));
             }
@@ -1498,15 +1503,30 @@ namespace LcdFusion
                 _lastError = string.IsNullOrEmpty(extraError)
                     ? Loc.T("err.wpeCrashed", exitCode, MaxConsecutiveRestarts)
                     : Loc.T("err.wpeCrashed", exitCode, MaxConsecutiveRestarts) + " (" + extraError + ")";
-                AppLogger.Error("WpeIpc:" + _screen, "Restart exhausted after " + MaxConsecutiveRestarts + " crashes: " + _lastError);
+                AppLogger.Error("WpeIpc:" + _screenTag, "Restart exhausted after " + MaxConsecutiveRestarts + " crashes: " + _lastError);
             }
+        }
+
+        private static string SanitizeShmTag(string tag)
+        {
+            if (string.IsNullOrEmpty(tag)) return "scr";
+            var sb = new StringBuilder(Math.Min(24, tag.Length));
+            for (int i = 0; i < tag.Length && sb.Length < 24; i++)
+            {
+                char c = tag[i];
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+                    sb.Append(c);
+                else
+                    sb.Append('_');
+            }
+            return sb.Length > 0 ? sb.ToString() : "scr";
         }
 
         private void CreateSharedMemoryLocked(int width, int height)
         {
             int seq = Interlocked.Increment(ref _shmCounter);
             int pid = Process.GetCurrentProcess().Id;
-            _shmName = string.Format(@"Local\LcdFusion_Wpe_{0}_{1}_{2}", pid, (int)_screen, seq);
+            _shmName = string.Format(@"Local\LcdFusion_Wpe_{0}_{1}_{2}", pid, SanitizeShmTag(_screenTag), seq);
 
             long size = WallpaperIpcProtocol.CalculateMappingSize(width, height);
             MemoryMappedFileSecurity sec = RendererSecurity.CreateSharedMemorySecurity();
@@ -1538,18 +1558,18 @@ namespace LcdFusion
                 string line = _json.Serialize(payload);
                 if (!string.Equals(cmdName, "sensors", StringComparison.OrdinalIgnoreCase))
                 {
-                    AppLogger.Info("WpeIpc:" + _screen, "TX[pid=" + _child.ProcessId + "] " + line);
+                    AppLogger.Info("WpeIpc:" + _screenTag, "TX[pid=" + _child.ProcessId + "] " + line);
                 }
                 else if (!_firstSensorsLogged)
                 {
                     _firstSensorsLogged = true;
-                    AppLogger.Info("WpeIpc:" + _screen, "TX[pid=" + _child.ProcessId + "] first sensors payload sent");
+                    AppLogger.Info("WpeIpc:" + _screenTag, "TX[pid=" + _child.ProcessId + "] first sensors payload sent");
                 }
                 _child.Stdin.WriteLine(line);
             }
             catch (Exception ex)
             {
-                AppLogger.Error("WpeIpc:" + _screen, "SendCommandLocked failed", ex);
+                AppLogger.Error("WpeIpc:" + _screenTag, "SendCommandLocked failed", ex);
                 if (!_fatalProtocolError && !_pendingRestart)
                 {
                     _lastErrorCode = "IPC_WRITE_ERROR";
@@ -1594,7 +1614,7 @@ namespace LcdFusion
                 while (!_disposed && reader != null && (line = reader.ReadLine()) != null)
                 {
                     if (!string.IsNullOrWhiteSpace(line))
-                        AppLogger.Warn("WpeStderr:" + _screen, "[pid=" + child.ProcessId + "] " + line);
+                        AppLogger.Warn("WpeStderr:" + _screenTag, "[pid=" + child.ProcessId + "] " + line);
                 }
             }
             catch { }
@@ -1627,7 +1647,7 @@ namespace LcdFusion
                         object gpuObj;
                         if (obj.TryGetValue("gpu", out gpuObj) && gpuObj != null)
                             _activeGpuName = Convert.ToString(gpuObj);
-                        AppLogger.Info("WpeIpc:" + _screen, string.Format(
+                        AppLogger.Info("WpeIpc:" + _screenTag, string.Format(
                             "RX ready: gen={0} pid={1} backend='{2}' gpu='{3}' elapsedMs={4}",
                             generation, _child != null ? _child.ProcessId : 0, _backendName, _activeGpuName,
                             _clock.ElapsedMilliseconds - _childStartedAtMs));
@@ -1654,7 +1674,7 @@ namespace LcdFusion
                         _lastError = msg;
 
                         bool nonRec = IsNonRecoverableErrorCode(code);
-                        AppLogger.Error("WpeIpc:" + _screen, string.Format(
+                        AppLogger.Error("WpeIpc:" + _screenTag, string.Format(
                             "RX error: gen={0} pid={1} code='{2}' nonRecoverable={3} message='{4}'",
                             generation, _child != null ? _child.ProcessId : 0, code, nonRec, msg));
 
@@ -1667,7 +1687,7 @@ namespace LcdFusion
                         {
                             // Transient startup/load failure (e.g. cold-boot timeout or GPU/SHM hiccup):
                             // child stays alive on `continue;` in IPC loop, so recycle it with backoff.
-                            AppLogger.Warn("WpeIpc:" + _screen, "Recycling child after transient load error: " + code);
+                            AppLogger.Warn("WpeIpc:" + _screenTag, "Recycling child after transient load error: " + code);
                             KillAndDetachChildLocked();
                             ScheduleOrExhaustRestartLocked(-3, code + ": " + msg);
                         }
@@ -1676,14 +1696,14 @@ namespace LcdFusion
                     {
                         object stObj;
                         string st = (obj.TryGetValue("state", out stObj) && stObj != null) ? Convert.ToString(stObj) : "";
-                        AppLogger.Info("WpeIpc:" + _screen, "RX status: gen=" + generation + " pid=" + (_child != null ? _child.ProcessId : 0) + " state=" + st);
+                        AppLogger.Info("WpeIpc:" + _screenTag, "RX status: gen=" + generation + " pid=" + (_child != null ? _child.ProcessId : 0) + " state=" + st);
                     }
                     else if (string.Equals(ev, "log", StringComparison.OrdinalIgnoreCase))
                     {
                         object lvlObj, msgObj;
                         string lvl = (obj.TryGetValue("level", out lvlObj) && lvlObj != null) ? Convert.ToString(lvlObj) : "INFO";
                         string msg = (obj.TryGetValue("message", out msgObj) && msgObj != null) ? Convert.ToString(msgObj) : "";
-                        string cat = "WpeChild:" + _screen + ":" + (_child != null ? _child.ProcessId : 0);
+                        string cat = "WpeChild:" + _screenTag + ":" + (_child != null ? _child.ProcessId : 0);
                         if (string.Equals(lvl, "ERROR", StringComparison.OrdinalIgnoreCase)) AppLogger.Error(cat, msg);
                         else if (string.Equals(lvl, "WARN", StringComparison.OrdinalIgnoreCase)) AppLogger.Warn(cat, msg);
                         else AppLogger.Info(cat, msg);

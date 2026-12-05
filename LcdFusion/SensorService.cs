@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO.MemoryMappedFiles;
 using System.Management;
 using System.Text;
@@ -41,21 +42,38 @@ namespace LcdFusion
     // (shared memory) or LibreHardwareMonitor / OpenHardwareMonitor (WMI) for temp/load.
     internal static class SensorService
     {
+        private static readonly Stopwatch SmoothClock = Stopwatch.StartNew();
+        private static readonly SensorSmoother Smoother = new SensorSmoother();
+
         public static SensorReading Read()
         {
-            SensorReading reading;
-            try { reading = ReadLhm(); if (reading.Available) return reading; } catch { }
+            SensorReading reading = null;
+            try
+            {
+                SensorReading lhm = ReadLhm();
+                if (lhm.Available) reading = lhm;
+            }
+            catch { }
 
-            reading = ReadHwInfo();
-            if (reading.Available) return reading;
+            if (reading == null)
+            {
+                SensorReading hw = ReadHwInfo();
+                if (hw.Available) reading = hw;
+            }
+            if (reading == null)
+            {
+                SensorReading wmi = ReadWmi("root\\LibreHardwareMonitor", "LibreHardwareMonitor");
+                if (wmi.Available) reading = wmi;
+            }
+            if (reading == null)
+            {
+                SensorReading ohm = ReadWmi("root\\OpenHardwareMonitor", "OpenHardwareMonitor");
+                if (ohm.Available) reading = ohm;
+            }
 
-            reading = ReadWmi("root\\LibreHardwareMonitor", "LibreHardwareMonitor");
-            if (reading.Available) return reading;
-
-            reading = ReadWmi("root\\OpenHardwareMonitor", "OpenHardwareMonitor");
-            if (reading.Available) return reading;
-
-            return new SensorReading();
+            if (reading == null) return new SensorReading();
+            Smoother.Apply(reading, SmoothClock.ElapsedMilliseconds);
+            return reading;
         }
 
         public static void Close()
@@ -68,6 +86,132 @@ namespace LcdFusion
                     _computer = null;
                 }
             }
+            Smoother.Reset();
+        }
+
+        // Smooths instantaneous hardware sensor spikes (especially AMD Tctl/Tdie and Intel CPU Package)
+        // using a 3-sample median filter + EMA for CPU temperature, and gentle EMA for GPU/load/power.
+        internal sealed class SensorSmoother
+        {
+            private const long StaleResetMs = 10000;
+            private const double CpuTempAlpha = 0.35;
+            private const double GeneralAlpha = 0.35;
+
+            private readonly object _sync = new object();
+            private long _lastMs = -1;
+
+            private bool _hasCpuTemp;
+            private double _cpuTemp0, _cpuTemp1, _cpuTemp2;
+            private double _cpuTempEma;
+
+            private bool _hasGpuTemp; private double _gpuTempEma;
+            private bool _hasCpuLoad; private double _cpuLoadEma;
+            private bool _hasGpuLoad; private double _gpuLoadEma;
+            private bool _hasCpuPower; private double _cpuPowerEma;
+            private bool _hasGpuPower; private double _gpuPowerEma;
+
+            public void Reset()
+            {
+                lock (_sync)
+                {
+                    ResetLocked();
+                }
+            }
+
+            private void ResetLocked()
+            {
+                _lastMs = -1;
+                _hasCpuTemp = false;
+                _hasGpuTemp = false;
+                _hasCpuLoad = false;
+                _hasGpuLoad = false;
+                _hasCpuPower = false;
+                _hasGpuPower = false;
+            }
+
+            public void Apply(SensorReading r, long nowMs)
+            {
+                if (r == null || !r.Available) return;
+                lock (_sync)
+                {
+                    if (_lastMs >= 0 && (nowMs - _lastMs) > StaleResetMs)
+                        ResetLocked();
+                    _lastMs = nowMs;
+
+                    if (r.HasCpuTemp && IsValidTemp(r.CpuTempC))
+                    {
+                        if (!_hasCpuTemp)
+                        {
+                            _cpuTemp0 = _cpuTemp1 = _cpuTemp2 = _cpuTempEma = r.CpuTempC;
+                            _hasCpuTemp = true;
+                        }
+                        else
+                        {
+                            _cpuTemp0 = _cpuTemp1;
+                            _cpuTemp1 = _cpuTemp2;
+                            _cpuTemp2 = r.CpuTempC;
+                            double med = Median3(_cpuTemp0, _cpuTemp1, _cpuTemp2);
+                            _cpuTempEma += CpuTempAlpha * (med - _cpuTempEma);
+                        }
+                        r.CpuTempC = _cpuTempEma;
+                    }
+
+                    if (r.HasGpuTemp && IsValidTemp(r.GpuTempC))
+                    {
+                        _gpuTempEma = _hasGpuTemp ? _gpuTempEma + GeneralAlpha * (r.GpuTempC - _gpuTempEma) : r.GpuTempC;
+                        _hasGpuTemp = true;
+                        r.GpuTempC = _gpuTempEma;
+                    }
+
+                    if (r.HasCpuLoad)
+                    {
+                        double clamped = Clamp(r.CpuLoad, 0, 100);
+                        _cpuLoadEma = _hasCpuLoad ? _cpuLoadEma + GeneralAlpha * (clamped - _cpuLoadEma) : clamped;
+                        _hasCpuLoad = true;
+                        r.CpuLoad = _cpuLoadEma;
+                    }
+
+                    if (r.HasGpuLoad)
+                    {
+                        double clamped = Clamp(r.GpuLoad, 0, 100);
+                        _gpuLoadEma = _hasGpuLoad ? _gpuLoadEma + GeneralAlpha * (clamped - _gpuLoadEma) : clamped;
+                        _hasGpuLoad = true;
+                        r.GpuLoad = _gpuLoadEma;
+                    }
+
+                    if (r.HasCpuPower && r.CpuPowerW >= 0 && r.CpuPowerW <= 1000)
+                    {
+                        _cpuPowerEma = _hasCpuPower ? _cpuPowerEma + GeneralAlpha * (r.CpuPowerW - _cpuPowerEma) : r.CpuPowerW;
+                        _hasCpuPower = true;
+                        r.CpuPowerW = _cpuPowerEma;
+                    }
+
+                    if (r.HasGpuPower && r.GpuPowerW >= 0 && r.GpuPowerW <= 1500)
+                    {
+                        _gpuPowerEma = _hasGpuPower ? _gpuPowerEma + GeneralAlpha * (r.GpuPowerW - _gpuPowerEma) : r.GpuPowerW;
+                        _hasGpuPower = true;
+                        r.GpuPowerW = _gpuPowerEma;
+                    }
+                }
+            }
+
+            private static double Median3(double a, double b, double c)
+            {
+                if (a > b) { double t = a; a = b; b = t; }
+                if (b > c) { double t = b; b = c; c = t; }
+                if (a > b) { double t = a; a = b; b = t; }
+                return b;
+            }
+
+            private static double Clamp(double v, double lo, double hi)
+            {
+                return v < lo ? lo : (v > hi ? hi : v);
+            }
+        }
+
+        private static bool IsValidTemp(double v)
+        {
+            return !double.IsNaN(v) && !double.IsInfinity(v) && v > 0.0 && v <= 125.0;
         }
 
         // ---- LibreHardwareMonitorLib (bundled) --------------------------------------
@@ -139,8 +283,12 @@ namespace LcdFusion
                 switch (s.SensorType)
                 {
                     case SensorType.Temperature:
+                        if (!IsValidTemp(v)) break;
                         if (low.Contains("distance") || low.Contains("tjmax")) break;
-                        int sc = (low.Contains("tctl") || low.Contains("tdie")) ? 3 : (low.Contains("package") ? 2 : (low.Contains("ccd") ? 0 : 1));
+                        int sc = (low.Contains("tctl") || low.Contains("tdie")) ? 4
+                            : (low.Contains("package") ? 3
+                            : (low.Contains("core average") ? 2
+                            : (low.Contains("ccd") ? 0 : 1)));
                         if (sc > bestTempScore) { bestTempScore = sc; bestTemp = v; }
                         break;
                     case SensorType.Load:
@@ -213,6 +361,7 @@ namespace LcdFusion
                 switch (s.SensorType)
                 {
                     case SensorType.Temperature:
+                        if (!IsValidTemp(v)) break;
                         if (low == "gpu core") tempCore = v;
                         else if (low.Contains("hot spot") || low.Contains("hotspot")) { r.HasGpuHotSpot = true; r.GpuHotSpotC = v; }
                         else if (double.IsNaN(tempAny)) tempAny = v;
@@ -317,6 +466,7 @@ namespace LcdFusion
 
                     if (type == 1)
                     {
+                        if (!IsValidTemp(value)) continue;
                         if (IsCpu(lower) && PreferTemp(label, cpuTemp)) cpuTemp = value;
                         else if (IsGpu(lower) && PreferTemp(label, gpuTemp)) gpuTemp = value;
                     }
@@ -378,7 +528,7 @@ namespace LcdFusion
                             string id = Convert.ToString(mo["Identifier"]).ToLowerInvariant();
                             string name = Convert.ToString(mo["Name"]);
                             double value = ToDouble(mo["Value"]);
-                            if (double.IsNaN(value)) continue;
+                            if (!IsValidTemp(value)) continue;
                             if (id.Contains("cpu") && (double.IsNaN(cpuTemp) || PreferTemp(name, cpuTemp))) cpuTemp = value;
                             else if (id.Contains("gpu") && (double.IsNaN(gpuTemp) || PreferTemp(name, gpuTemp))) gpuTemp = value;
                         }
