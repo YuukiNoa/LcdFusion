@@ -60,6 +60,7 @@ namespace LcdFusion.Tests
             Run("OverviewStage_UpdateAllCardBezelsLightweight", TestOverviewStageUpdateAllCardBezels);
             Run("OverviewStage_CollapsedToVisiblePreservesCardHeight", TestOverviewCollapsedToVisiblePreservesCardHeight);
             Run("SensorService_SmootherRejectsCpuTempSpikesAndConverges", TestSensorSmoother);
+            Run("WallpaperCatalog_SliderPrecisionMatchesWpeSchema", TestWallpaperSliderPrecision);
 
             Console.WriteLine();
             Console.WriteLine("TOTAL: {0} passed, {1} failed", _passed, _failed);
@@ -1299,6 +1300,65 @@ namespace LcdFusion.Tests
             var rFresh = new SensorReading { Available = true, HasCpuTemp = true, CpuTempC = 38.0 };
             smoother.Apply(rFresh, 40000);
             Assert(Math.Abs(rFresh.CpuTempC - 38.0) < 0.01, "Stale gap should reset smoother to fresh temp, got " + rFresh.CpuTempC);
+        }
+
+        private static void TestWallpaperSliderPrecision()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "lcdfusion_wpe_slider_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                string json = @"{
+  ""title"": ""Slider Precision Test"",
+  ""type"": ""web"",
+  ""file"": ""index.html"",
+  ""general"": {
+    ""properties"": {
+      ""int_default"": { ""type"": ""slider"", ""text"": ""Opacity"", ""min"": 0, ""max"": 100, ""value"": 50 },
+      ""int_step"":    { ""type"": ""slider"", ""text"": ""Scale"", ""min"": 0, ""max"": 100, ""step"": 5, ""fraction"": false, ""value"": 50 },
+      ""frac_p1"":     { ""type"": ""slider"", ""text"": ""Speed"", ""min"": 0, ""max"": 5, ""fraction"": true, ""precision"": 1, ""value"": 1.5 },
+      ""frac_step"":   { ""type"": ""slider"", ""text"": ""Step"", ""min"": 0, ""max"": 2, ""fraction"": true, ""precision"": 2, ""step"": 0.25, ""value"": 0.5 }
+    }
+  }
+}";
+                File.WriteAllText(Path.Combine(dir, "project.json"), json, Encoding.UTF8);
+                File.WriteAllText(Path.Combine(dir, "index.html"), "<html></html>", Encoding.UTF8);
+
+                WallpaperEntry entry = WallpaperCatalog.TryLoadWallpaperDir(dir);
+                Assert(entry != null && entry.Properties.Count == 4, "Expected 4 slider properties");
+
+                var byKey = new Dictionary<string, WallpaperPropertyDef>(StringComparer.OrdinalIgnoreCase);
+                foreach (var p in entry.Properties) byKey[p.Key] = p;
+
+                // 1. Default slider without "fraction": true -> integer (precision 0, step 1)
+                Assert(!byKey["int_default"].Fraction && byKey["int_default"].Precision == 0 && byKey["int_default"].Step == 1.0,
+                    "Default WPE slider should be integer step=1, got frac=" + byKey["int_default"].Fraction + " step=" + byKey["int_default"].Step);
+                Assert(byKey["int_default"].FormatValue(42.739) == "43", "Integer slider should format as integer, got " + byKey["int_default"].FormatValue(42.739));
+
+                // 2. Explicit integer step=5
+                Assert(!byKey["int_step"].Fraction && byKey["int_step"].Step == 5.0, "Expected step=5");
+                Assert(byKey["int_step"].FormatValue(43.2) == "45", "Expected snap to 45, got " + byKey["int_step"].FormatValue(43.2));
+
+                // 3. Fractional precision=1 -> step=0.1
+                Assert(byKey["frac_p1"].Fraction && byKey["frac_p1"].Precision == 1 && Math.Abs(byKey["frac_p1"].Step - 0.1) < 1e-6,
+                    "Expected fraction precision=1 step=0.1");
+                Assert(byKey["frac_p1"].FormatValue(1.46) == "1.5", "Expected 1.5, got " + byKey["frac_p1"].FormatValue(1.46));
+
+                // 4. Fractional step=0.25
+                Assert(byKey["frac_step"].Fraction && Math.Abs(byKey["frac_step"].Step - 0.25) < 1e-6, "Expected step=0.25");
+                Assert(byKey["frac_step"].FormatValue(0.68) == "0.75", "Expected snap to 0.75, got " + byKey["frac_step"].FormatValue(0.68));
+
+                // 5. Typed map emits int for integer slider and double for fractional slider
+                var typed = WallpaperCatalog.ConvertPropsToTypedMap(
+                    new Dictionary<string, string> { { "int_default", "42.6" }, { "frac_p1", "1.46" } },
+                    entry.Properties);
+                Assert(typed["int_default"] is int && (int)typed["int_default"] == 43, "Integer slider should convert to int 43");
+                Assert(typed["frac_p1"] is double && Math.Abs((double)typed["frac_p1"] - 1.5) < 1e-6, "Fractional slider should convert to double 1.5");
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
         }
     }
 }

@@ -683,28 +683,74 @@ namespace LcdFusion.UI
 
         private void BuildInlineWallpaperProperties(LcdScene scene, WallpaperEntry entry)
         {
+            List<WallpaperPropertyDef> defs = entry.Properties;
+
+            // Distinct elevated card so Wallpaper Engine parameters stand out clearly
+            var card = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = UiIcons.FreezeBrush("#182334"),
+                BorderBrush = UiIcons.FreezeBrush("#385E8BFF"),
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(0, 8, 0, 4),
+                SnapsToDevicePixels = true
+            };
+            var cardStack = new StackPanel();
+
             var headerBtn = new Button
             {
                 HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                Padding = new Thickness(4, 4, 4, 4),
-                Margin = new Thickness(0, 4, 0, 2)
+                Padding = new Thickness(10, 8, 10, 8),
+                Cursor = Cursors.Hand
             };
             headerBtn.SetResourceReference(StyleProperty, "GhostIconBtn");
 
             var hdrGrid = new Grid();
             hdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             hdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            hdrGrid.Children.Add(new TextBlock
+
+            var titleWrap = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            titleWrap.Children.Add(new Border
+            {
+                Width = 6,
+                Height = 6,
+                CornerRadius = new CornerRadius(3),
+                Background = UiIcons.FreezeBrush("#5E8BFF"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 7, 0)
+            });
+            titleWrap.Children.Add(new TextBlock
             {
                 Text = Loc.T("prop.wpeParams"),
-                FontSize = 11.5,
-                Foreground = UiIcons.FreezeBrush("#94A3B8")
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = UiIcons.FreezeBrush("#E2E8F0"),
+                VerticalAlignment = VerticalAlignment.Center
             });
+            var countBadge = new Border
+            {
+                Background = UiIcons.FreezeBrush("#245E8BFF"),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(6, 1, 6, 1),
+                Margin = new Thickness(7, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = defs.Count.ToString(CultureInfo.InvariantCulture),
+                    FontSize = 10,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = UiIcons.FreezeBrush("#93C5FD")
+                }
+            };
+            titleWrap.Children.Add(countBadge);
+            hdrGrid.Children.Add(titleWrap);
+
             var chevron = new TextBlock
             {
                 Text = _wpePropsExpanded ? "▴" : "▾",
-                FontSize = 11,
-                Foreground = UiIcons.FreezeBrush("#64748B")
+                FontSize = 11.5,
+                Foreground = UiIcons.FreezeBrush("#94A3B8"),
+                VerticalAlignment = VerticalAlignment.Center
             };
             Grid.SetColumn(chevron, 1);
             hdrGrid.Children.Add(chevron);
@@ -715,19 +761,30 @@ namespace LcdFusion.UI
                 _wpePropsExpanded = !_wpePropsExpanded;
                 RebuildParams();
             };
-            _paramsHost.Children.Add(headerBtn);
+            cardStack.Children.Add(headerBtn);
 
-            if (!_wpePropsExpanded) return;
+            if (!_wpePropsExpanded)
+            {
+                card.Child = cardStack;
+                _paramsHost.Children.Add(card);
+                return;
+            }
+
+            cardStack.Children.Add(new Border
+            {
+                Height = 1,
+                Background = UiIcons.FreezeBrush("#18FFFFFF"),
+                Margin = new Thickness(10, 0, 10, 0)
+            });
 
             var scroll = new ScrollViewer
             {
-                MaxHeight = 160,
+                MaxHeight = 200,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Margin = new Thickness(0, 4, 0, 6)
+                Padding = new Thickness(10, 8, 10, 10)
             };
             var stack = new StackPanel();
-            List<WallpaperPropertyDef> defs = entry.Properties;
 
             for (int i = 0; i < defs.Count; i++)
             {
@@ -743,7 +800,7 @@ namespace LcdFusion.UI
                     {
                         Content = def.Label,
                         IsChecked = isChecked,
-                        Margin = new Thickness(2, 4, 2, 4),
+                        Margin = new Thickness(0, 4, 0, 4),
                         FontSize = 11.5
                     };
                     string key = def.Key;
@@ -756,32 +813,49 @@ namespace LcdFusion.UI
                     double num;
                     if (!double.TryParse(curVal, NumberStyles.Float, CultureInfo.InvariantCulture, out num))
                         num = def.Min;
-                    num = Math.Max(def.Min, Math.Min(def.Max, num));
+                    num = def.SnapValue(num);
 
-                    var label = new TextBlock
+                    var slHeader = new Grid { Margin = new Thickness(0, 4, 0, 2) };
+                    slHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    slHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    slHeader.Children.Add(new TextBlock
                     {
-                        Text = def.Label + "  " + num.ToString("0.##", CultureInfo.InvariantCulture),
+                        Text = def.Label,
                         FontSize = 11,
-                        Foreground = UiIcons.FreezeBrush("#94A3B8"),
-                        Margin = new Thickness(2, 4, 2, 2)
+                        Foreground = UiIcons.FreezeBrush("#CBD5E1"),
+                        TextTrimming = TextTrimming.CharacterEllipsis
+                    });
+                    var valText = new TextBlock
+                    {
+                        Text = def.FormatValue(num),
+                        FontSize = 11,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = UiIcons.FreezeBrush("#93C5FD"),
+                        Margin = new Thickness(8, 0, 0, 0)
                     };
+                    Grid.SetColumn(valText, 1);
+                    slHeader.Children.Add(valText);
+
                     var sl = new Slider
                     {
                         Minimum = def.Min,
                         Maximum = def.Max,
                         Value = num,
+                        IsSnapToTickEnabled = true,
+                        TickFrequency = def.Step,
                         SmallChange = def.Step,
                         LargeChange = def.Step * 5
                     };
+                    WallpaperPropertyDef capturedDef = def;
                     string key = def.Key;
-                    string lbl = def.Label;
                     sl.ValueChanged += delegate
                     {
-                        string fmt = sl.Value.ToString("0.###", CultureInfo.InvariantCulture);
-                        label.Text = lbl + "  " + sl.Value.ToString("0.##", CultureInfo.InvariantCulture);
+                        string fmt = capturedDef.FormatValue(sl.Value);
+                        valText.Text = fmt;
                         QueueSingleWpeProp(key, fmt, defs);
                     };
-                    stack.Children.Add(label);
+                    stack.Children.Add(slHeader);
                     stack.Children.Add(sl);
                 }
                 else if (def.Type == "combo" && def.Options.Count > 0)
@@ -790,8 +864,8 @@ namespace LcdFusion.UI
                     {
                         Text = def.Label,
                         FontSize = 11,
-                        Foreground = UiIcons.FreezeBrush("#94A3B8"),
-                        Margin = new Thickness(2, 4, 2, 2)
+                        Foreground = UiIcons.FreezeBrush("#CBD5E1"),
+                        Margin = new Thickness(0, 4, 0, 2)
                     });
                     var combo = new ComboBox { Margin = new Thickness(0, 0, 0, 4) };
                     int selIdx = 0;
@@ -817,8 +891,8 @@ namespace LcdFusion.UI
                     {
                         Text = def.Label,
                         FontSize = 11,
-                        Foreground = UiIcons.FreezeBrush("#94A3B8"),
-                        Margin = new Thickness(2, 4, 2, 2)
+                        Foreground = UiIcons.FreezeBrush("#CBD5E1"),
+                        Margin = new Thickness(0, 4, 0, 2)
                     });
                     var tb = new TextBox { Text = curVal, Margin = new Thickness(0, 0, 0, 4) };
                     string key = def.Key;
@@ -870,7 +944,9 @@ namespace LcdFusion.UI
             stack.Children.Add(resetPropsBtn);
 
             scroll.Content = stack;
-            _paramsHost.Children.Add(scroll);
+            cardStack.Children.Add(scroll);
+            card.Child = cardStack;
+            _paramsHost.Children.Add(card);
         }
 
         private void ApplySingleWpeProp(string key, string value, List<WallpaperPropertyDef> defs)

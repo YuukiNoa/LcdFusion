@@ -22,9 +22,31 @@ namespace LcdFusion
         public string DefaultValue = "";
         public double Min;
         public double Max = 1.0;
-        public double Step = 0.01;
+        public double Step = 1.0;
+        public bool Fraction;
+        public int Precision;
         public int Order;
         public readonly List<WallpaperPropertyOption> Options = new List<WallpaperPropertyOption>();
+
+        public double SnapValue(double val)
+        {
+            double clamped = Math.Max(Min, Math.Min(Max, val));
+            if (Step > 0)
+            {
+                double steps = Math.Round((clamped - Min) / Step, MidpointRounding.AwayFromZero);
+                clamped = Math.Max(Min, Math.Min(Max, Min + steps * Step));
+            }
+            return Math.Round(clamped, Math.Max(0, Math.Min(4, Precision)), MidpointRounding.AwayFromZero);
+        }
+
+        public string FormatValue(double val)
+        {
+            double v = SnapValue(val);
+            if (!Fraction || Precision <= 0)
+                return ((int)Math.Round(v, MidpointRounding.AwayFromZero)).ToString(CultureInfo.InvariantCulture);
+            string fmt = Precision == 1 ? "0.#" : (Precision == 2 ? "0.##" : "0.###");
+            return v.ToString(fmt, CultureInfo.InvariantCulture);
+        }
     }
 
     internal sealed class WallpaperEntry
@@ -284,9 +306,48 @@ namespace LcdFusion
                     def.Min = ReadJsonDouble(p, "min", 0.0);
                     def.Max = ReadJsonDouble(p, "max", 1.0);
                     if (def.Max <= def.Min) def.Max = def.Min + 1.0;
-                    double precision = ReadJsonDouble(p, "precision", 2.0);
-                    double step = ReadJsonDouble(p, "step", 0.0);
-                    def.Step = step > 0 ? step : Math.Pow(10.0, -Math.Max(0, Math.Min(4, (int)precision)));
+
+                    bool fracVal;
+                    bool hasFraction = TryReadJsonBool(p, "fraction", out fracVal);
+                    double rawPrecision = ReadJsonDouble(p, "precision", double.NaN);
+                    double rawStep = ReadJsonDouble(p, "step", 0.0);
+
+                    // Match Wallpaper Engine project.json slider schema:
+                    // integer by default unless "fraction": true (or fractional step/bounds/default).
+                    bool isFraction = hasFraction && fracVal;
+                    if (!hasFraction)
+                    {
+                        if ((rawStep > 0 && rawStep < 1.0) ||
+                            Math.Abs(def.Min - Math.Round(def.Min)) > 1e-6 ||
+                            Math.Abs(def.Max - Math.Round(def.Max)) > 1e-6)
+                        {
+                            isFraction = true;
+                        }
+                        else
+                        {
+                            double defNum;
+                            if (double.TryParse(def.DefaultValue, NumberStyles.Float, CultureInfo.InvariantCulture, out defNum) &&
+                                Math.Abs(defNum - Math.Round(defNum)) > 1e-6)
+                            {
+                                isFraction = true;
+                            }
+                        }
+                    }
+
+                    def.Fraction = isFraction;
+                    if (!isFraction)
+                    {
+                        def.Precision = 0;
+                        def.Step = rawStep >= 1.0 ? Math.Round(rawStep) : 1.0;
+                    }
+                    else
+                    {
+                        int prec = !double.IsNaN(rawPrecision) ? (int)Math.Round(rawPrecision) : 2;
+                        if (prec < 1) prec = 1;
+                        if (prec > 3) prec = 3;
+                        def.Precision = prec;
+                        def.Step = rawStep > 0 ? rawStep : Math.Pow(10.0, -prec);
+                    }
                 }
                 else if (type == "combo")
                 {
@@ -351,7 +412,10 @@ namespace LcdFusion
                         double d;
                         if (double.TryParse(kv.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out d))
                         {
-                            result[kv.Key] = d;
+                            double snapped = def.SnapValue(d);
+                            result[kv.Key] = (!def.Fraction || def.Precision <= 0)
+                                ? (object)(int)Math.Round(snapped, MidpointRounding.AwayFromZero)
+                                : snapped;
                             continue;
                         }
                     }
@@ -391,6 +455,20 @@ namespace LcdFusion
             if (val is bool) return ((bool)val) ? "true" : "false";
             if (val is IFormattable) return ((IFormattable)val).ToString(null, CultureInfo.InvariantCulture);
             return Convert.ToString(val) ?? "";
+        }
+
+        private static bool TryReadJsonBool(Dictionary<string, object> dict, string key, out bool result)
+        {
+            object val;
+            if (TryGetIgnoreCase(dict, key, out val) && val != null)
+            {
+                if (val is bool) { result = (bool)val; return true; }
+                string s = Convert.ToString(val);
+                if (string.Equals(s, "true", StringComparison.OrdinalIgnoreCase) || s == "1") { result = true; return true; }
+                if (string.Equals(s, "false", StringComparison.OrdinalIgnoreCase) || s == "0") { result = false; return true; }
+            }
+            result = false;
+            return false;
         }
 
         private static double ReadJsonDouble(Dictionary<string, object> dict, string key, double fallback)
