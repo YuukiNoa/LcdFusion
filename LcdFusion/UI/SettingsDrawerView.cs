@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Shell;
 
 namespace LcdFusion.UI
 {
@@ -23,6 +24,9 @@ namespace LcdFusion.UI
         public string ResolvedAssetsDir = "";
         public bool HasValkyrie;
         public string ValkyriePanelMode = "auto";
+        public bool PawnIoInstalled;
+        public string PawnIoVersion = "";
+        public bool PawnIoInstalling;
     }
 
     // Global settings slide-in drawer (320px wide, opened by clicking the top-bar gear icon).
@@ -47,20 +51,22 @@ namespace LcdFusion.UI
         public event Action<int> RenderScaleChanged;
         public event Action<string, string> WallpaperPathsChanged;
         public event Action<string> ValkyriePanelChanged;
+        public event Action InstallPawnIoRequested;
         public event Action AboutRequested;
 
         public SettingsDrawerView()
         {
-            Width = 320;
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            // Header
+            // Header (46px, draggable when hosted in Settings Window)
             var headerBorder = new Border
             {
-                Padding = new Thickness(16, 14, 12, 12),
-                BorderThickness = new Thickness(0, 0, 0, 1)
+                Height = 46,
+                Padding = new Thickness(18, 0, 0, 0),
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Background = Brushes.Transparent
             };
             headerBorder.SetResourceReference(Border.BorderBrushProperty, "BorderSoft");
 
@@ -80,11 +86,15 @@ namespace LcdFusion.UI
 
             var closeBtn = new Button
             {
-                Width = 28,
-                Height = 28,
-                Content = UiIcons.CreateIcon(UiIcons.CloseX, 13.5, 2.0)
+                Width = 46,
+                Height = 45,
+                Content = "✕",
+                FontSize = 12,
+                Foreground = UiIcons.FreezeBrush("#CBD5E1"),
+                VerticalAlignment = VerticalAlignment.Top
             };
-            closeBtn.SetResourceReference(StyleProperty, "GhostIconBtn");
+            closeBtn.SetResourceReference(StyleProperty, "WinCloseBtn");
+            WindowChrome.SetIsHitTestVisibleInChrome(closeBtn, true);
             closeBtn.Click += delegate { if (CloseRequested != null) CloseRequested(); };
             Grid.SetColumn(closeBtn, 1);
             hdrGrid.Children.Add(closeBtn);
@@ -95,7 +105,7 @@ namespace LcdFusion.UI
             _body = new StackPanel { Margin = new Thickness(14, 14, 14, 14) };
             _scroll = new ScrollViewer
             {
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
                 Content = _body
             };
@@ -259,7 +269,7 @@ namespace LcdFusion.UI
             card2.Child = c2Stack;
             _body.Children.Add(card2);
 
-            // Card 3: Wallpaper Engine Renderer Status (+ expandable manual paths & optional Valkyrie panel)
+            // Card 3: Wallpaper Engine Renderer Status (+ expandable manual paths), PawnIO Driver & optional Valkyrie panel
             var card3 = MakeCard(12);
             var c3Stack = new StackPanel();
 
@@ -267,12 +277,24 @@ namespace LcdFusion.UI
             var wpeHdr = MakeRow(Loc.T("st.wpeStatus"));
             wpeHdr.Cursor = Cursors.Hand;
             wpeHdr.Background = Brushes.Transparent;
-            var statusDot = UiIcons.CreateStaticStatusDot(rendererOk);
-            statusDot.HorizontalAlignment = HorizontalAlignment.Right;
-            statusDot.VerticalAlignment = VerticalAlignment.Center;
+            var wpeRight = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            wpeRight.Children.Add(MakeStatusBadge(rendererOk));
+            wpeRight.Children.Add(new TextBlock
+            {
+                Text = _wpePathsExpanded ? "▾" : "▸",
+                FontSize = 12,
+                Foreground = UiIcons.FreezeBrush("#94A3B8"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(8, 0, 0, 0)
+            });
             UiIcons.ApplyFastTooltip(wpeHdr, rendererOk ? _state.ResolvedRendererExe : Loc.T("wpe.notFound"));
-            Grid.SetColumn(statusDot, 1);
-            wpeHdr.Children.Add(statusDot);
+            Grid.SetColumn(wpeRight, 1);
+            wpeHdr.Children.Add(wpeRight);
             wpeHdr.MouseLeftButtonUp += delegate
             {
                 _wpePathsExpanded = !_wpePathsExpanded;
@@ -282,7 +304,17 @@ namespace LcdFusion.UI
 
             if (_wpePathsExpanded)
             {
-                c3Stack.Children.Add(MakePathPicker(
+                var wpeSubBox = new Border
+                {
+                    Margin = new Thickness(0, 8, 0, 2),
+                    Padding = new Thickness(10, 2, 10, 8),
+                    CornerRadius = new CornerRadius(8),
+                    Background = UiIcons.FreezeBrush("#14FFFFFF"),
+                    BorderBrush = UiIcons.FreezeBrush("#22FFFFFF"),
+                    BorderThickness = new Thickness(1)
+                };
+                var wpeSubStack = new StackPanel();
+                wpeSubStack.Children.Add(MakePathPicker(
                     Loc.T("wpe.renderer"),
                     string.IsNullOrEmpty(_state.ResolvedRendererExe) ? Loc.T("wpe.notFound") : _state.ResolvedRendererExe,
                     delegate
@@ -297,7 +329,7 @@ namespace LcdFusion.UI
                         }
                     }));
 
-                c3Stack.Children.Add(MakePathPicker(
+                wpeSubStack.Children.Add(MakePathPicker(
                     Loc.T("wpe.assets"),
                     string.IsNullOrEmpty(_state.ResolvedAssetsDir) ? Loc.T("wpe.notFound") : _state.ResolvedAssetsDir,
                     delegate
@@ -313,7 +345,45 @@ namespace LcdFusion.UI
                             }
                         }
                     }));
+                wpeSubBox.Child = wpeSubStack;
+                c3Stack.Children.Add(wpeSubBox);
             }
+
+            // PawnIO driver status + one-click online install
+            var pawnRow = MakeRow(Loc.T("pawnio.status"), 10);
+            var pawnRight = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            if (_state.PawnIoInstalled)
+            {
+                pawnRight.Children.Add(MakeStatusBadge(true));
+                string tip = string.IsNullOrEmpty(_state.PawnIoVersion)
+                    ? Loc.T("pawnio.installed")
+                    : (Loc.T("pawnio.installed") + " (v" + _state.PawnIoVersion + ")");
+                UiIcons.ApplyFastTooltip(pawnRow, tip);
+            }
+            else
+            {
+                pawnRight.Children.Add(MakeStatusBadge(false));
+                var pawnBtn = new Button
+                {
+                    Content = _state.PawnIoInstalling ? Loc.T("pawnio.installing") : Loc.T("pawnio.install"),
+                    FontSize = 11,
+                    Padding = new Thickness(9, 2, 9, 2),
+                    Margin = new Thickness(8, 0, 0, 0),
+                    IsEnabled = !_state.PawnIoInstalling
+                };
+                pawnBtn.SetResourceReference(StyleProperty, "GhostToggleBtn");
+                pawnBtn.Click += delegate { if (InstallPawnIoRequested != null) InstallPawnIoRequested(); };
+                pawnRight.Children.Add(pawnBtn);
+                UiIcons.ApplyFastTooltip(pawnRow, Loc.T("pawnio.notInstalled"));
+            }
+            Grid.SetColumn(pawnRight, 1);
+            pawnRow.Children.Add(pawnRight);
+            c3Stack.Children.Add(pawnRow);
 
             if (_state.HasValkyrie)
             {
@@ -397,9 +467,26 @@ namespace LcdFusion.UI
             return g;
         }
 
-        private static StackPanel MakePathPicker(string label, string value, Action onBrowse)
+        private static TextBlock MakeStatusBadge(bool ok)
         {
-            var wrap = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
+            return new TextBlock
+            {
+                Text = ok ? "✓" : "✕",
+                FontSize = 14,
+                FontWeight = FontWeights.Bold,
+                Foreground = UiIcons.FreezeBrush(ok ? "#4ADE80" : "#F87171"),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+        }
+
+        private static Grid MakePathPicker(string label, string value, Action onBrowse)
+        {
+            var wrap = new Grid { Margin = new Thickness(0, 6, 0, 0) };
+            wrap.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            wrap.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            wrap.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
             var top = new Grid();
             top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -408,13 +495,15 @@ namespace LcdFusion.UI
                 Text = label,
                 FontSize = 11,
                 Foreground = UiIcons.FreezeBrush("#94A3B8"),
-                VerticalAlignment = VerticalAlignment.Center
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
             });
             var browseBtn = new Button
             {
                 Content = Loc.T("wpe.browse"),
                 FontSize = 11,
-                Padding = new Thickness(6, 2, 6, 2)
+                Padding = new Thickness(8, 2, 8, 2),
+                Margin = new Thickness(8, 0, 0, 0)
             };
             browseBtn.SetResourceReference(StyleProperty, "GhostIconBtn");
             browseBtn.Click += delegate { if (onBrowse != null) onBrowse(); };
@@ -422,14 +511,17 @@ namespace LcdFusion.UI
             top.Children.Add(browseBtn);
             wrap.Children.Add(top);
 
-            wrap.Children.Add(new TextBlock
+            var pathText = new TextBlock
             {
                 Text = value,
                 FontSize = 10.5,
                 Foreground = UiIcons.FreezeBrush("#64748B"),
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                Margin = new Thickness(0, 2, 0, 0)
-            });
+                Margin = new Thickness(0, 3, 0, 0)
+            };
+            UiIcons.ApplyFastTooltip(pathText, value);
+            Grid.SetRow(pathText, 1);
+            wrap.Children.Add(pathText);
             return wrap;
         }
     }

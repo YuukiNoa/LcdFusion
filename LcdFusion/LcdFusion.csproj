@@ -6,6 +6,7 @@
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <Prefer32Bit>false</Prefer32Bit>
     <RootNamespace>LcdFusion</RootNamespace>
     <AssemblyName>LcdFusion</AssemblyName>
@@ -17,23 +18,13 @@
     <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
   </PropertyGroup>
 
-  <!-- LibUsbDotNet comes straight from NuGet. -->
+  <!-- NuGet dependencies: LibreHardwareMonitorLib 0.9.6+ uses PawnIO instead of WinRing0. -->
   <ItemGroup>
     <PackageReference Include="LibUsbDotNet" Version="2.2.29" />
+    <PackageReference Include="LibreHardwareMonitorLib" Version="0.9.6" />
   </ItemGroup>
 
-  <!-- LibreHardwareMonitor 0.9.4 + HidSharp are referenced from the validated vendored
-       binaries; their NuGet metadata otherwise drags in an out-of-band System.Management
-       that conflicts with the in-box one this assembly is built against. -->
   <ItemGroup>
-    <Reference Include="LibreHardwareMonitorLib">
-      <HintPath>..\tools\librehardwaremonitor\LibreHardwareMonitorLib.dll</HintPath>
-      <Private>true</Private>
-    </Reference>
-    <Reference Include="HidSharp">
-      <HintPath>..\tools\librehardwaremonitor\HidSharp.dll</HintPath>
-      <Private>true</Private>
-    </Reference>
     <Reference Include="System.Management" />
     <Reference Include="System.Web.Extensions" />
   </ItemGroup>

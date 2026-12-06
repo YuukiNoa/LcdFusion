@@ -159,6 +159,7 @@ namespace LcdFusion
         public string ScreenOffBehavior = "run";  // "run" | "pause" | "stop"
         public int WallpaperMaxFps = 0;           // 0 = per-screen default; otherwise 10/15/20/24/30
         public int WallpaperRenderScale = 100;    // 100 / 75 / 60 / 50 (%)
+        public bool PawnIoPromptDismissed;        // true once user declines the startup PawnIO install prompt
         public List<int> RecentColors = new List<int>();
         public List<string> RecentLocalFiles = new List<string>();
         public List<ScreenSettingEntry> ScreenSettings = new List<ScreenSettingEntry>();

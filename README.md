@@ -59,7 +59,7 @@ When `LcdFusion.exe` runs elevated under UAC (High Integrity), it automatically 
 
 - Windows 10 / 11 (**x64**).
 - .NET Framework 4.8 (ships with Windows 10/11).
-- **Administrator rights**: the app requests elevation (UAC). This is required so LibreHardwareMonitor can load its kernel driver and read CPU temperatures (e.g., Ryzen Tctl/Tdie). GPU temperature works without elevation.
+- **Administrator rights & PawnIO driver**: the app requests elevation (UAC). LibreHardwareMonitorLib 0.9.6+ uses the signed [PawnIO](https://pawnio.eu/) kernel driver (replacing WinRing0 to avoid Windows Defender false positives) to read CPU temperatures/power (e.g., Ryzen Tctl/Tdie). Install PawnIO once if CPU temperature is missing; GPU temperature works without it.
 - The display interface must be bound to a generic USB driver:
   - **BoWei** (`374A:A005`) uses in‑box **WinUSB**.
   - **Thermalright** (`0416:5408`) uses **WinUSB**.
@@ -91,7 +91,7 @@ dotnet build LcdFusion/LcdFusion.csproj -c Release
 ./pack.ps1 -Version 1.0.15
 ```
 
-`LibUsbDotNet` is restored from NuGet; `LibreHardwareMonitorLib` and `HidSharp` are referenced from `tools/librehardwaremonitor/`. `pack.ps1` intentionally excludes any `wpe-renderer.exe` binary and writes a `renderer\README.txt` explaining how to install the optional GPL‑2.0 renderer separately.
+`LibUsbDotNet` and `LibreHardwareMonitorLib` (along with its transitive dependencies such as `HidSharp`) are restored from NuGet. `pack.ps1` intentionally excludes any `wpe-renderer.exe` binary and writes a `renderer\README.txt` explaining how to install the optional GPL‑2.0 renderer separately.
 
 ---
 
@@ -176,7 +176,6 @@ LcdFusion.Tests/                  # automated unit & WPF STA UI regression test 
 protocol/
   ValkyrieHidInitializer.cs       # Valkyrie HID init & panel timing probe
 tools/
-  librehardwaremonitor/           # LibreHardwareMonitorLib.dll + HidSharp.dll
   wpe-renderer-mock/              # 64-bit C# mock renderer for IPC v1 testing
   extract-valkyrie-init.ps1       # USB init sequence extractor
   parse-usbpcap.ps1               # USBPcap capture analyzer

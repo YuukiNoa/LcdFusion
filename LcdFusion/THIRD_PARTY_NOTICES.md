@@ -3,13 +3,13 @@
 LCD Fusion redistributes the following components unmodified. Each component remains
 under its own license; the full texts are in the `licenses/` folder.
 
-## LibreHardwareMonitorLib 0.9.4 — MPL-2.0
-Used for CPU/GPU sensor readings.
+## LibreHardwareMonitorLib 0.9.6 — MPL-2.0
+Used for CPU/GPU sensor readings (uses the signed PawnIO driver instead of WinRing0).
 - Source: https://github.com/LibreHardwareMonitor/LibreHardwareMonitor
 - License: Mozilla Public License 2.0 — `licenses/MPL-2.0.txt`
 - Per MPL-2.0, the corresponding source for this binary is available at the URL above.
 
-## HidSharp 2.1.0 — Apache-2.0
+## HidSharp 2.6.4 — Apache-2.0
 Dependency of LibreHardwareMonitorLib (HID access).
 - Source: https://github.com/IntergatedCircuits/HidSharp · https://www.zer7.com/software/hidsharp
 - License: Apache License 2.0 — `licenses/Apache-2.0.txt`

@@ -201,6 +201,15 @@ namespace LcdFusion
             { "card.bindDriver", "Associa WinUSB" },
             { "card.releaseBusy", "Libera USB" },
             { "wpe.browseCard", "+ Sfoglia cartella" },
+            { "pawnio.status", "Driver PawnIO" },
+            { "pawnio.install", "Installa" },
+            { "pawnio.installing", "Installazione…" },
+            { "pawnio.installed", "Installato" },
+            { "pawnio.notInstalled", "Non installato (necessario per temp/potenza CPU)" },
+            { "pawnio.prompt", "Il driver di monitoraggio hardware PawnIO non è installato. Senza di esso non è possibile leggere la temperatura e la potenza della CPU.\n\nScaricare e installare ora il driver ufficiale firmato? (Puoi installarlo anche in seguito nelle Impostazioni.)" },
+            { "pawnio.ok", "Driver PawnIO installato correttamente. Sensori hardware ricollegati." },
+            { "pawnio.reboot", "Driver PawnIO installato. Riavvia il PC per attivarlo." },
+            { "pawnio.fail", "Installazione di PawnIO non riuscita: {0}\n\nPuoi scaricarlo manualmente da https://pawnio.eu/." },
         };
 
         private static readonly Dictionary<string, string> En = new Dictionary<string, string>
@@ -348,6 +357,15 @@ namespace LcdFusion
             { "card.bindDriver", "Bind WinUSB" },
             { "card.releaseBusy", "Release USB" },
             { "wpe.browseCard", "+ Browse folder" },
+            { "pawnio.status", "PawnIO Driver" },
+            { "pawnio.install", "Install" },
+            { "pawnio.installing", "Installing…" },
+            { "pawnio.installed", "Installed" },
+            { "pawnio.notInstalled", "Not installed (required for CPU temp/power)" },
+            { "pawnio.prompt", "The PawnIO hardware monitoring driver is not installed. CPU temperature and power sensors will be unavailable without it.\n\nDownload and install the official signed driver now? (You can also install it later in Settings.)" },
+            { "pawnio.ok", "PawnIO driver installed successfully. Hardware sensors have been reconnected." },
+            { "pawnio.reboot", "PawnIO driver installed. Please restart your PC for it to take effect." },
+            { "pawnio.fail", "Failed to install PawnIO driver: {0}\n\nYou can also install it manually from https://pawnio.eu/." },
         };
 
         private static readonly Dictionary<string, string> De = new Dictionary<string, string>
@@ -495,6 +513,15 @@ namespace LcdFusion
             { "card.bindDriver", "WinUSB binden" },
             { "card.releaseBusy", "USB freigeben" },
             { "wpe.browseCard", "+ Ordner wählen" },
+            { "pawnio.status", "PawnIO-Treiber" },
+            { "pawnio.install", "Installieren" },
+            { "pawnio.installing", "Installiere…" },
+            { "pawnio.installed", "Installiert" },
+            { "pawnio.notInstalled", "Nicht installiert (für CPU-Temp./Leistung erforderlich)" },
+            { "pawnio.prompt", "Der PawnIO-Hardwaretreiber ist nicht installiert. Ohne ihn können CPU-Temperatur und -Leistung nicht ausgelesen werden.\n\nOffiziellen signierten Treiber jetzt herunterladen und installieren? (Auch später in den Einstellungen möglich.)" },
+            { "pawnio.ok", "PawnIO-Treiber erfolgreich installiert. Sensoren wurden neu verbunden." },
+            { "pawnio.reboot", "PawnIO-Treiber installiert. Bitte starten Sie den PC neu." },
+            { "pawnio.fail", "Installation von PawnIO fehlgeschlagen: {0}\n\nSie können ihn auch manuell von https://pawnio.eu/ installieren." },
         };
 
         private static readonly Dictionary<string, string> Zh = new Dictionary<string, string>
@@ -642,6 +669,15 @@ namespace LcdFusion
             { "card.bindDriver", "绑定驱动" },
             { "card.releaseBusy", "释放占用" },
             { "wpe.browseCard", "+ 浏览目录" },
+            { "pawnio.status", "PawnIO 驱动" },
+            { "pawnio.install", "安装" },
+            { "pawnio.installing", "安装中…" },
+            { "pawnio.installed", "已安装" },
+            { "pawnio.notInstalled", "未安装（读取 CPU 温度/功耗需要此驱动）" },
+            { "pawnio.prompt", "检测到系统未安装 PawnIO 硬件监控驱动，缺少该驱动将无法读取 CPU 温度与功耗。\n\n是否立即联网下载并安装官方签名驱动？（也可以稍后在“设置”中安装）" },
+            { "pawnio.ok", "PawnIO 驱动安装成功，已自动重新连接硬件传感器。" },
+            { "pawnio.reboot", "PawnIO 驱动已安装，请重启电脑以使其生效。" },
+            { "pawnio.fail", "PawnIO 驱动安装失败：{0}\n\n你也可以手动从 https://pawnio.eu/ 下载安装。" },
         };
 
         private static readonly Dictionary<string, Dictionary<string, string>> _all =

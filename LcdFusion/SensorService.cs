@@ -239,6 +239,19 @@ namespace LcdFusion
             {
                 if (_computer == null)
                 {
+                    try
+                    {
+                        if (LibreHardwareMonitor.PawnIo.PawnIo.IsInstalled)
+                        {
+                            AppLogger.Info("Sensors", "PawnIO driver detected (v" + LibreHardwareMonitor.PawnIo.PawnIo.Version + ").");
+                        }
+                        else
+                        {
+                            AppLogger.Warn("Sensors", "PawnIO driver is not installed; CPU temperature/power sensors require PawnIO (https://pawnio.eu/).");
+                        }
+                    }
+                    catch { }
+
                     Computer computer = new Computer { IsCpuEnabled = true, IsGpuEnabled = true, IsMemoryEnabled = true };
                     computer.Open();
                     _computer = computer;

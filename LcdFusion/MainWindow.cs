@@ -38,6 +38,7 @@ namespace LcdFusion
         private Border _rightDrawerHost;
         private EditDrawerView _editDrawer;
         private SettingsDrawerView _settingsDrawer;
+        private Window _settingsWindow;
 
         private ScaleTransform _overviewScale;
         private TranslateTransform _overviewTranslate;
@@ -45,7 +46,6 @@ namespace LcdFusion
         private TranslateTransform _drawerTranslate;
 
         private string _editingScreenKey = "";
-        private bool _settingsOpen;
         private bool _transitioning;
         private int _transitionSeq;
         private bool _hasInitialScan;
@@ -177,6 +177,7 @@ namespace LcdFusion
             try { SystemEvents.SessionSwitch += OnSessionSwitch; } catch { }
 
             PreviewKeyDown += OnWindowPreviewKeyDown;
+            Loaded += OnMainWindowLoaded;
             Activated += delegate { OnWindowVisibilityOrFocusChanged(true); };
             Deactivated += delegate { OnWindowVisibilityOrFocusChanged(false); };
             IsVisibleChanged += delegate { OnWindowVisibilityOrFocusChanged(false); };
@@ -259,6 +260,7 @@ namespace LcdFusion
             _settingsDrawer.RenderScaleChanged += OnRenderScaleChanged;
             _settingsDrawer.WallpaperPathsChanged += OnWallpaperPathsChanged;
             _settingsDrawer.ValkyriePanelChanged += OnValkyriePanelChanged;
+            _settingsDrawer.InstallPawnIoRequested += OnInstallPawnIoRequested;
             _settingsDrawer.AboutRequested += ShowAboutDialog;
 
             _drawerTranslate = new TranslateTransform(0, 0);
@@ -419,13 +421,6 @@ namespace LcdFusion
             ScreenViewModel vm;
             if (!_screenMap.TryGetValue(screenKey, out vm)) return;
 
-            if (_settingsOpen)
-            {
-                _settingsOpen = false;
-                ResetDrawerTransformAndOpacity();
-                _rightDrawerHost.Visibility = Visibility.Collapsed;
-            }
-
             _editingScreenKey = screenKey;
             _transitioning = true;
             int seq = ++_transitionSeq;
@@ -498,11 +493,8 @@ namespace LcdFusion
 
             ResetFocusTransformAndOpacity();
             _focusStage.Visibility = Visibility.Collapsed;
-            if (!_settingsOpen)
-            {
-                ResetDrawerTransformAndOpacity();
-                _rightDrawerHost.Visibility = Visibility.Collapsed;
-            }
+            ResetDrawerTransformAndOpacity();
+            _rightDrawerHost.Visibility = Visibility.Collapsed;
 
             _overviewStage.RefreshAllCards();
             ResetOverviewTransformAndOpacity();
@@ -530,49 +522,76 @@ namespace LcdFusion
 
         private void ToggleSettingsDrawer()
         {
-            if (!string.IsNullOrEmpty(_editingScreenKey))
+            if (_settingsWindow != null)
             {
-                _settingsOpen = true;
-                ExitEditMode();
-                ShowSettingsDrawerAnimated();
+                if (_settingsWindow.WindowState == WindowState.Minimized)
+                    _settingsWindow.WindowState = WindowState.Normal;
+                _settingsWindow.Activate();
                 return;
             }
 
-            if (_settingsOpen) CloseSettingsDrawer();
-            else
-            {
-                _settingsOpen = true;
-                ShowSettingsDrawerAnimated();
-            }
-        }
-
-        private void ShowSettingsDrawerAnimated()
-        {
             _settingsDrawer.Bind(BuildSettingsSnapshot());
-            _rightDrawerHost.Child = _settingsDrawer;
-            ResetDrawerTransformAndOpacity();
-            _rightDrawerHost.Opacity = 0.0;
-            _drawerTranslate.X = 28.0;
-            _rightDrawerHost.Visibility = Visibility.Visible;
 
-            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-            int seq = _transitionSeq;
-            var fade = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease };
-            fade.Completed += delegate
+            var outer = new Grid();
+            outer.SetResourceReference(Panel.BackgroundProperty, "Bg");
+            var glow = new Border { IsHitTestVisible = false };
+            glow.SetResourceReference(Border.BackgroundProperty, "WindowGlowBrush");
+            outer.Children.Add(glow);
+            outer.Children.Add(_settingsDrawer);
+
+            var frame = new Border
             {
-                if (seq == _transitionSeq && _settingsOpen) ResetDrawerTransformAndOpacity();
+                BorderThickness = new Thickness(1),
+                Child = outer
             };
-            _rightDrawerHost.BeginAnimation(OpacityProperty, fade);
-            _drawerTranslate.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(28.0, 0.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease });
+            frame.SetResourceReference(Border.BorderBrushProperty, "BorderSoft");
+
+            var win = new Window
+            {
+                Title = Loc.T("settings.title"),
+                Owner = this,
+                Width = 420,
+                Height = 500,
+                ResizeMode = ResizeMode.NoResize,
+                WindowStyle = WindowStyle.None,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                ShowInTaskbar = false,
+                Background = Brushes.Transparent,
+                Content = frame
+            };
+            win.Resources.MergedDictionaries.Add(Theme.Build());
+            WindowChrome.SetWindowChrome(win, new WindowChrome
+            {
+                CaptionHeight = 46,
+                ResizeBorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(12),
+                GlassFrameThickness = new Thickness(0),
+                UseAeroCaptionButtons = false
+            });
+            win.PreviewKeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Key == Key.Escape)
+                {
+                    e.Handled = true;
+                    win.Close();
+                }
+            };
+            win.Closed += delegate
+            {
+                outer.Children.Remove(_settingsDrawer);
+                if (object.ReferenceEquals(_settingsWindow, win))
+                    _settingsWindow = null;
+            };
+
+            _settingsWindow = win;
+            win.Show();
         }
 
         private void CloseSettingsDrawer()
         {
-            _settingsOpen = false;
-            if (string.IsNullOrEmpty(_editingScreenKey))
+            if (_settingsWindow != null)
             {
-                ResetDrawerTransformAndOpacity();
-                _rightDrawerHost.Visibility = Visibility.Collapsed;
+                _settingsWindow.Close();
             }
         }
 
@@ -583,11 +602,6 @@ namespace LcdFusion
             {
                 e.Handled = true;
                 ExitEditMode();
-            }
-            else if (_settingsOpen)
-            {
-                e.Handled = true;
-                CloseSettingsDrawer();
             }
         }
 
@@ -728,15 +742,81 @@ namespace LcdFusion
                 AssetsDirPath = _settings.WallpaperAssetsDir ?? "",
                 ResolvedAssetsDir = _engine.ResolvedWallpaperAssetsDir(),
                 HasValkyrie = hasValk,
-                ValkyriePanelMode = _settings.ValkyriePanel ?? "auto"
+                ValkyriePanelMode = _settings.ValkyriePanel ?? "auto",
+                PawnIoInstalled = PawnIoInstallerService.IsInstalled(),
+                PawnIoVersion = PawnIoInstallerService.GetInstalledVersionString(),
+                PawnIoInstalling = PawnIoInstallerService.IsInstalling
             };
+        }
+
+        private bool _pawnIoCheckedOnStartup;
+
+        private async void OnMainWindowLoaded(object sender, RoutedEventArgs e)
+        {
+            if (_pawnIoCheckedOnStartup) return;
+            _pawnIoCheckedOnStartup = true;
+            if (_settings.PawnIoPromptDismissed) return;
+            if (PawnIoInstallerService.IsInstalled()) return;
+
+            await System.Threading.Tasks.Task.Delay(600);
+            if (Dispatcher.HasShutdownStarted || !IsVisible || WindowState == WindowState.Minimized) return;
+            if (PawnIoInstallerService.IsInstalled()) return;
+
+            MessageBoxResult res = MessageBox.Show(
+                this,
+                Loc.T("pawnio.prompt"),
+                "LCD Fusion",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Information);
+
+            if (res == MessageBoxResult.Yes)
+            {
+                await RunPawnIoInstallAsync();
+            }
+            else
+            {
+                _settings.PawnIoPromptDismissed = true;
+                ScheduleAutoSave();
+            }
+        }
+
+        private async void OnInstallPawnIoRequested()
+        {
+            await RunPawnIoInstallAsync();
+        }
+
+        private async System.Threading.Tasks.Task RunPawnIoInstallAsync()
+        {
+            if (PawnIoInstallerService.IsInstalling) return;
+
+            var task = PawnIoInstallerService.DownloadAndInstallAsync();
+            if (_settingsWindow != null) _settingsDrawer.Bind(BuildSettingsSnapshot());
+
+            PawnIoInstallResult result = await task;
+            if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+
+            if (_settingsWindow != null) _settingsDrawer.Bind(BuildSettingsSnapshot());
+
+            Window owner = (_settingsWindow != null && _settingsWindow.IsVisible) ? _settingsWindow : this;
+            if (result.Success)
+            {
+                _settings.PawnIoPromptDismissed = false;
+                ScheduleAutoSave();
+                string msg = result.RebootRequired ? Loc.T("pawnio.reboot") : Loc.T("pawnio.ok");
+                MessageBox.Show(owner, msg, "LCD Fusion", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            else
+            {
+                string msg = Loc.T("pawnio.fail", result.ErrorMessage);
+                MessageBox.Show(owner, msg, "LCD Fusion", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
 
         private void OnAutoStartToggled(bool enable)
         {
             bool ok = enable ? AutoStartService.Enable() : AutoStartService.Disable();
             _autoStart = ok ? enable : AutoStartService.IsEnabled();
-            if (_settingsOpen) _settingsDrawer.Bind(BuildSettingsSnapshot());
+            if (_settingsWindow != null) _settingsDrawer.Bind(BuildSettingsSnapshot());
         }
 
         private void OnLanguageSelected(string code)
@@ -755,8 +835,11 @@ namespace LcdFusion
                 _focusStage.Refresh();
                 _editDrawer.Refresh();
             }
-            if (_settingsOpen)
+            if (_settingsWindow != null)
+            {
+                _settingsWindow.Title = Loc.T("settings.title");
                 _settingsDrawer.Bind(BuildSettingsSnapshot());
+            }
             CloseTrayMenu();
         }
 
