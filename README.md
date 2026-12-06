@@ -8,9 +8,11 @@ LCD Fusion talks directly to the USB displays found on **Valkyrie** (Myth.Cool /
 
 ## Screenshots
 
-![LCD Fusion editor with Valkyrie preview and device controls](docs/screenshot-editor-valkyrie.png)
+![LCD Fusion multi-screen overview gallery](docs/screenshot-overview.jpg)
 
-![LCD Fusion About and legal dialog](docs/screenshot-about-legal.png)
+![LCD Fusion focus edit mode with slide-in wallpaper drawer](docs/screenshot-focus-edit.jpg)
+
+![LCD Fusion About and legal dialog](docs/screenshot-about-legal.jpg)
 
 ---
 
