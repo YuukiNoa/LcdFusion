@@ -313,9 +313,11 @@ namespace LcdFusion
                 };
 
                 IntPtr pFileInfo = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)));
+                bool structMarshaled = false;
                 try
                 {
                     Marshal.StructureToPtr(fileInfo, pFileInfo, false);
+                    structMarshaled = true;
                     var trustData = new WINTRUST_DATA
                     {
                         cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_DATA)),
@@ -350,6 +352,8 @@ namespace LcdFusion
                 }
                 finally
                 {
+                    if (structMarshaled)
+                        Marshal.DestroyStructure<WINTRUST_FILE_INFO>(pFileInfo);
                     Marshal.FreeHGlobal(pFileInfo);
                 }
             }

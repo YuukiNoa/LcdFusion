@@ -92,7 +92,7 @@ namespace LcdFusion
             {
                 ModelId = "thermalright-trofeo-9.16", Brand = "Thermalright / TRCC", Model = "Thermalright Trofeo 9.16\" LCD (0416:5408)",
                 Vid = 0x0416, Pid = 0x5408, Width = 1920, Height = 462,
-                Protocol = "thermalright-winusb-jpeg", Transport = DriverTransportKind.WinUsb, Implemented = true
+                Protocol = "thermalright-trofeo-jpeg", Transport = DriverTransportKind.WinUsb, Implemented = true
             },
 
             // --- Overlapping extensions ---
@@ -100,7 +100,7 @@ namespace LcdFusion
             {
                 ModelId = "thermalright-trofeo-11.3", Brand = "Thermalright / TRCC", Model = "Thermalright Trofeo 11.3\" LCD (0416:5408)",
                 Vid = 0x0416, Pid = 0x5408, Width = 440, Height = 1920,
-                Protocol = "thermalright-winusb-jpeg", Transport = DriverTransportKind.WinUsb, IsExperimental = true, Implemented = true
+                Protocol = "thermalright-trofeo-jpeg", Transport = DriverTransportKind.WinUsb, IsExperimental = true, Implemented = true
             },
             new LcdProduct
             {

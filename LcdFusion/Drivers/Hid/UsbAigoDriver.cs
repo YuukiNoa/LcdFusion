@@ -13,7 +13,7 @@ namespace LcdFusion.Drivers.Hid
     /// Uses 1024-byte native Windows HID reports (no Zadig), 5A/5B byte-stuffed HTTP-like control commands,
     /// 24-byte unescaped picture headers + <= 1000B JPEG chunks, and 5.0s STATE heartbeat.
     /// </summary>
-    internal sealed class UsbAigoDriver : ILcdDriver
+    internal sealed class UsbAigoDriver : ILcdDriver, IRefreshableDriver
     {
         public const ushort VendorId = 0x1D6B;
         public const ushort ProductId = 0x0103;
@@ -24,7 +24,9 @@ namespace LcdFusion.Drivers.Hid
 
         private readonly object _sync = new object();
         private readonly Func<IHidTransport> _hidFactory;
-        private readonly KeepaliveScheduler _keepalive;
+        private readonly byte[] _reportBuf = new byte[ReportSize];
+        private readonly byte[] _replyBuf = new byte[ReportSize];
+        private byte[] _brightnessBuf;
         private IHidTransport _hid;
         private bool _initialized;
         private bool _disposed;
@@ -35,8 +37,7 @@ namespace LcdFusion.Drivers.Hid
         {
             ScreenKey = screenKey;
             SerialNumber = serialNumber ?? "";
-            _hidFactory = hidFactory ?? (() => WinHidTransport.Open(VendorId, ProductId, ReportSize, "AIGO"));
-            _keepalive = new KeepaliveScheduler("AigoHeartbeat", 5000, SendHeartbeat);
+            _hidFactory = hidFactory ?? (() => WinHidTransport.Open(VendorId, ProductId, ReportSize, "AIGO", SerialNumber));
 
             Capabilities = new DriverCapabilities
             {
@@ -57,8 +58,9 @@ namespace LcdFusion.Drivers.Hid
         public int NativeWidth { get { return 462; } }
         public int NativeHeight { get { return 1920; } }
         public DriverCapabilities Capabilities { get; }
-        public bool IsConnected { get { return _hid != null && _hid.IsOpen; } }
+        public bool IsConnected { get { IHidTransport h = _hid; return !_disposed && h != null && h.IsOpen; } }
         public int Brightness { get { return _brightness; } }
+        public int RefreshIntervalMs { get { return 5000; } }
 
         internal static byte[] ByteStuff(byte[] raw)
         {
@@ -135,6 +137,7 @@ namespace LcdFusion.Drivers.Hid
 
         public DirectSendResult PushBgra(byte[] bgra, int width, int height, Rectangle? dirtyRect = null)
         {
+            if (_disposed) return new DirectSendResult(false, "Driver disposed.");
             if (bgra == null || width <= 0 || height <= 0)
                 return new DirectSendResult(false, "Invalid BGRA frame.");
 
@@ -143,13 +146,18 @@ namespace LcdFusion.Drivers.Hid
                 try
                 {
                     EnsureInitializedLocked();
-                    byte[] adjusted = _brightness < 100 ? PixelEncoders.ApplyBrightness(bgra, _brightness) : bgra;
-                    byte[] jpeg = ImageEncoders.EncodeJpeg(adjusted, width, height, MaxJpegBytes, 85);
-                    List<byte[]> reports = BuildJpegReports(jpeg);
-                    for (int i = 0; i < reports.Count; i++)
-                        _hid.WriteReport(reports[i], 0, reports[i].Length, 2000);
-                    _keepalive.Touch();
-                    _keepalive.Start();
+                    byte[] src = bgra;
+                    int br = _brightness;
+                    if (br < 100)
+                    {
+                        int needed = width * height * 4;
+                        if (_brightnessBuf == null || _brightnessBuf.Length < needed)
+                            _brightnessBuf = new byte[needed];
+                        PixelEncoders.ApplyBrightnessInto(bgra, _brightnessBuf, needed, br);
+                        src = _brightnessBuf;
+                    }
+                    byte[] jpeg = ImageEncoders.EncodeJpeg(src, width, height, MaxJpegBytes, 85);
+                    WriteJpegReportsLocked(jpeg);
                     return new DirectSendResult(true, DisplayName + " active.");
                 }
                 catch (Exception ex)
@@ -157,6 +165,33 @@ namespace LcdFusion.Drivers.Hid
                     ResetLocked();
                     return new DirectSendResult(false, ex.Message);
                 }
+            }
+        }
+
+        private void WriteJpegReportsLocked(byte[] jpeg)
+        {
+            byte[] report = _reportBuf;
+            int totalChunks = Math.Max(1, (jpeg.Length + ChunkPayloadSize - 1) / ChunkPayloadSize);
+            for (int idx = 0; idx < totalChunks; idx++)
+            {
+                int off = idx * ChunkPayloadSize;
+                int take = Math.Min(ChunkPayloadSize, jpeg.Length - off);
+                int lenField = take + 21;
+                Array.Clear(report, 0, ChunkHeaderSize);
+                report[0] = 0x5C;
+                report[1] = (byte)(lenField >> 8);
+                report[2] = (byte)(lenField & 0xFF);
+                report[3] = 0x34;
+                report[4] = (byte)(totalChunks >> 8);
+                report[5] = (byte)(totalChunks & 0xFF);
+                report[6] = (byte)(idx >> 8);
+                report[7] = (byte)(idx & 0xFF);
+                report[8] = 0x01;
+                if (take > 0)
+                    Buffer.BlockCopy(jpeg, off, report, ChunkHeaderSize, take);
+                if (take < ChunkPayloadSize)
+                    Array.Clear(report, ChunkHeaderSize + take, ChunkPayloadSize - take);
+                _hid.WriteReport(report, 0, ReportSize, 2000);
             }
         }
 
@@ -182,16 +217,26 @@ namespace LcdFusion.Drivers.Hid
         {
             byte[] report = BuildControlReport(method, json, _seqNumber++);
             _hid.WriteReport(report, 0, report.Length, 2000);
-            byte[] reply = new byte[ReportSize];
-            _hid.ReadReport(reply, 0, reply.Length, 1000);
+            _hid.ReadReport(_replyBuf, 0, _replyBuf.Length, 1000);
         }
 
-        private void SendHeartbeat()
+        public DirectSendResult RefreshCurrentFrame()
         {
+            if (_disposed) return new DirectSendResult(false, "Driver disposed.");
             lock (_sync)
             {
-                if (_disposed || _hid == null || !_hid.IsOpen || !_initialized) return;
-                try { SendControlLocked("STATE all 1", "{\"heartbeat\":1}"); } catch { }
+                if (_disposed || _hid == null || !_hid.IsOpen || !_initialized)
+                    return new DirectSendResult(true, DisplayName + " idle.");
+                try
+                {
+                    SendControlLocked("STATE all 1", "{\"heartbeat\":1}");
+                    return new DirectSendResult(true, DisplayName + " active.");
+                }
+                catch (Exception ex)
+                {
+                    ResetLocked();
+                    return new DirectSendResult(false, ex.Message);
+                }
             }
         }
 
@@ -199,7 +244,6 @@ namespace LcdFusion.Drivers.Hid
 
         public void Stop()
         {
-            _keepalive.Stop();
             lock (_sync)
             {
                 if (_hid != null && _hid.IsOpen && _initialized)
@@ -220,7 +264,6 @@ namespace LcdFusion.Drivers.Hid
         {
             _disposed = true;
             Stop();
-            _keepalive.Dispose();
         }
     }
 

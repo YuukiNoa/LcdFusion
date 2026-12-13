@@ -23,7 +23,11 @@ namespace LcdFusion.Drivers.Common
 
         public bool IsOpen
         {
-            get { return !_disposed && _port != null && _port.IsOpen; }
+            get
+            {
+                SerialPort p = _port;
+                return !_disposed && p != null && p.IsOpen;
+            }
         }
 
         public void Open(int baudRate, bool rtsCts, int readTimeoutMs = 2000, int writeTimeoutMs = 5000)
@@ -44,7 +48,15 @@ namespace LcdFusion.Drivers.Common
                     WriteBufferSize = 131072,
                     ReadBufferSize = 65536
                 };
-                sp.Open();
+                try
+                {
+                    sp.Open();
+                }
+                catch
+                {
+                    try { sp.Dispose(); } catch { }
+                    throw;
+                }
                 _port = sp;
             }
         }

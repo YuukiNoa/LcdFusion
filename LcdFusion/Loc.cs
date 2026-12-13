@@ -42,6 +42,7 @@ namespace LcdFusion
             Dictionary<string, string> d;
             string v;
             if (_all.TryGetValue(Lang, out d) && d.TryGetValue(key, out v)) return v;
+            if (_all["en"].TryGetValue(key, out v)) return v;
             if (_all["it"].TryGetValue(key, out v)) return v;
             return key;
         }

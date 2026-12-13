@@ -34,6 +34,56 @@ namespace LcdFusion.UI
             public Border TargetBox;
         }
 
+        private sealed class WallpaperSlotItem
+        {
+            public bool IsBrowseCard;
+            public string Title;
+            public string Directory;
+            public string PreviewPath;
+            public bool IsActive;
+        }
+
+        private sealed class WallpaperRowItem
+        {
+            public EditDrawerView Owner;
+            public int Generation;
+            public WallpaperSlotItem Left;
+            public WallpaperSlotItem Right;
+        }
+
+        private sealed class WallpaperRowPresenter : Grid
+        {
+            private Border _leftHost;
+            private Border _rightHost;
+
+            public WallpaperRowPresenter()
+            {
+                ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                _leftHost = new Border();
+                _rightHost = new Border();
+                Grid.SetColumn(_rightHost, 1);
+                Children.Add(_leftHost);
+                Children.Add(_rightHost);
+
+                DataContextChanged += OnRowDataContextChanged;
+            }
+
+            private void OnRowDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
+            {
+                var row = e.NewValue as WallpaperRowItem;
+                if (row == null || row.Owner == null)
+                {
+                    _leftHost.Child = null;
+                    _rightHost.Child = null;
+                    return;
+                }
+                _leftHost.Child = row.Owner.BuildWallpaperSlotVisual(row.Left, row.Generation);
+                _rightHost.Child = row.Owner.BuildWallpaperSlotVisual(row.Right, row.Generation);
+            }
+        }
+
         private static readonly string[] AccentSwatches =
             { "#5E8BFF", "#38BDF8", "#34D399", "#FBBF24", "#F87171", "#E2E8F0" };
 
@@ -66,6 +116,7 @@ namespace LcdFusion.UI
         private readonly TextBlock _searchPlaceholder;
         private readonly ScrollViewer _contentScroll;
         private readonly StackPanel _contentHost;
+        private readonly ItemsControl _wallpaperList;
         private readonly TextBlock _errorBanner;
         private readonly StackPanel _paramsHost;
 
@@ -98,8 +149,15 @@ namespace LcdFusion.UI
         private ScreenViewModel _model;
         private ContentEngine _engine;
         private List<string> _recentLocalFiles = new List<string>();
+        private readonly Dictionary<string, bool> _localFileExistsCache =
+            new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, WallpaperEntry> _wallpaperEntryCache =
+            new Dictionary<string, WallpaperEntry>(StringComparer.OrdinalIgnoreCase);
         private List<WallpaperEntry> _wallpapers;
         private bool _scanningWallpapers;
+        private int _wallpaperScanGen;
+        private int _mediaLoadGen;
+        private int _wpeMetaGen;
         private bool _wpePropsExpanded;
 
         public event Action<string> SceneChanged;
@@ -178,7 +236,7 @@ namespace LcdFusion.UI
                 FlushPendingWpeProps();
             };
 
-            // Middle Scrollable Content Grid
+            // Middle Scrollable Content Grid (Builtin & Local)
             _contentHost = new StackPanel();
             _contentScroll = new ScrollViewer
             {
@@ -189,6 +247,11 @@ namespace LcdFusion.UI
             };
             Grid.SetRow(_contentScroll, 2);
             Children.Add(_contentScroll);
+
+            // Virtualized 2-column list for Wallpaper Engine tab (no 60-item cap, O(viewport) visual trees)
+            _wallpaperList = BuildVirtualizedWallpaperList();
+            Grid.SetRow(_wallpaperList, 2);
+            Children.Add(_wallpaperList);
 
             // Bottom Contextual Parameters Section
             var paramsBorder = new Border
@@ -214,6 +277,45 @@ namespace LcdFusion.UI
             Children.Add(paramsBorder);
         }
 
+        private static ItemsControl BuildVirtualizedWallpaperList()
+        {
+            var itemsPanelFactory = new FrameworkElementFactory(typeof(VirtualizingStackPanel));
+            var itemsPanel = new ItemsPanelTemplate(itemsPanelFactory);
+            itemsPanel.Seal();
+
+            var itemTemplate = new DataTemplate(typeof(WallpaperRowItem))
+            {
+                VisualTree = new FrameworkElementFactory(typeof(WallpaperRowPresenter))
+            };
+            itemTemplate.Seal();
+
+            var presenterFactory = new FrameworkElementFactory(typeof(ItemsPresenter));
+            var scrollFactory = new FrameworkElementFactory(typeof(ScrollViewer));
+            scrollFactory.SetValue(ScrollViewer.VerticalScrollBarVisibilityProperty, ScrollBarVisibility.Auto);
+            scrollFactory.SetValue(ScrollViewer.HorizontalScrollBarVisibilityProperty, ScrollBarVisibility.Disabled);
+            scrollFactory.SetValue(ScrollViewer.CanContentScrollProperty, true);
+            scrollFactory.SetValue(Control.PaddingProperty, new Thickness(14, 0, 10, 10));
+            scrollFactory.AppendChild(presenterFactory);
+
+            var ctrlTemplate = new ControlTemplate(typeof(ItemsControl))
+            {
+                VisualTree = scrollFactory
+            };
+            ctrlTemplate.Seal();
+
+            var ic = new ItemsControl
+            {
+                ItemsPanel = itemsPanel,
+                ItemTemplate = itemTemplate,
+                Template = ctrlTemplate,
+                Visibility = Visibility.Collapsed
+            };
+            VirtualizingPanel.SetIsVirtualizing(ic, true);
+            VirtualizingPanel.SetVirtualizationMode(ic, VirtualizationMode.Recycling);
+            VirtualizingPanel.SetScrollUnit(ic, ScrollUnit.Pixel);
+            return ic;
+        }
+
         private Button MakeSegTab(string label, ContentTab tab)
         {
             var btn = new Button { Content = label };
@@ -227,10 +329,26 @@ namespace LcdFusion.UI
             return btn;
         }
 
+        public void InvalidateWallpaperCatalog()
+        {
+            _wallpapers = null;
+            _wallpaperEntryCache.Clear();
+            _wallpaperScanGen++;
+            _scanningWallpapers = false;
+            if (_activeTab == ContentTab.Wallpaper && _model != null && _engine != null)
+            {
+                RebuildContentGrid();
+                RebuildParams();
+            }
+        }
+
         public void Bind(ScreenViewModel model, ContentEngine engine, List<string> recentLocalFiles, bool autoSelectTab)
         {
             FlushPendingWpeProps();
             _searchDebounce.Stop();
+            _mediaLoadGen++;
+            _wpeMetaGen++;
+            _localFileExistsCache.Clear();
             _model = model;
             _engine = engine;
             _recentLocalFiles = recentLocalFiles ?? new List<string>();
@@ -265,9 +383,14 @@ namespace LcdFusion.UI
             FlushPendingWpeProps();
             _searchDebounce.Stop();
             CancelPendingThumbDecodes();
+            _mediaLoadGen++;
+            _wpeMetaGen++;
             _model = null;
             _engine = null;
             _contentHost.Children.Clear();
+            _wallpaperList.ItemsSource = null;
+            _wallpaperList.Visibility = Visibility.Collapsed;
+            _contentScroll.Visibility = Visibility.Visible;
             _paramsHost.Children.Clear();
             ClearError();
         }
@@ -312,6 +435,9 @@ namespace LcdFusion.UI
             _gridGeneration++;
             PurgePendingThumbQueue();
             _contentHost.Children.Clear();
+            _wallpaperList.ItemsSource = null;
+            _wallpaperList.Visibility = Visibility.Collapsed;
+            _contentScroll.Visibility = Visibility.Visible;
             _searchWrap.Visibility = Visibility.Collapsed;
             if (_model == null || _engine == null) return;
 
@@ -389,6 +515,7 @@ namespace LcdFusion.UI
             Border previewBox;
             grid.Children.Add(MakeThumbCard(preset.DisplayName, thumb, null, preset.DefaultAccentHex, isActive, out previewBox, delegate
             {
+                _mediaLoadGen++;
                 ClearError();
                 DiscardPendingWpeProps();
                 _engine.LoadDashboard(_model.ScreenKey, presetId);
@@ -421,6 +548,7 @@ namespace LcdFusion.UI
                 if (!_scanningWallpapers)
                 {
                     _scanningWallpapers = true;
+                    int capturedScanGen = _wallpaperScanGen;
                     ThreadPool.QueueUserWorkItem(delegate
                     {
                         List<WallpaperEntry> found = null;
@@ -442,6 +570,7 @@ namespace LcdFusion.UI
                                 {
                                     Dispatcher.BeginInvoke(new Action(delegate
                                     {
+                                        if (capturedScanGen != _wallpaperScanGen) return;
                                         _wallpapers = result;
                                         _scanningWallpapers = false;
                                         if (_activeTab == ContentTab.Wallpaper && _model != null && _engine != null)
@@ -472,11 +601,26 @@ namespace LcdFusion.UI
             if (_wallpapers.Count > 4)
                 _searchWrap.Visibility = Visibility.Visible;
 
+            if (_wallpapers.Count == 0)
+            {
+                var emptyGrid = new UniformGrid { Columns = 2 };
+                emptyGrid.Children.Add(MakeDashedActionCard(Loc.T("wpe.browseCard"), BrowseWallpaperFolder));
+                _contentHost.Children.Add(emptyGrid);
+                _contentHost.Children.Add(new TextBlock
+                {
+                    Text = Loc.T("wpe.empty"),
+                    FontSize = 11,
+                    Foreground = UiIcons.FreezeBrush("#64748B"),
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(4, 10, 4, 4)
+                });
+                return;
+            }
+
             string query = (_searchBox.Text ?? "").Trim();
             SceneSnapshot scene = _engine.GetSceneSnapshot(_model.ScreenKey);
-            var grid = new UniformGrid { Columns = 2 };
+            var slots = new List<WallpaperSlotItem>(_wallpapers.Count + 1);
 
-            int shown = 0;
             for (int i = 0; i < _wallpapers.Count; i++)
             {
                 WallpaperEntry entry = _wallpapers[i];
@@ -489,47 +633,111 @@ namespace LcdFusion.UI
 
                 bool isActive = scene.Background == BackgroundKind.Wallpaper &&
                                 string.Equals(scene.MediaPath, entry.Directory, StringComparison.OrdinalIgnoreCase);
-                BitmapSource cachedThumb = TryGetCachedThumb(entry.PreviewPath);
-                string dir = entry.Directory;
-
-                Border unusedBox;
-                grid.Children.Add(MakeThumbCard(entry.DisplayTitle, cachedThumb, cachedThumb == null ? entry.PreviewPath : null, "#38BDF8", isActive, out unusedBox, delegate
+                slots.Add(new WallpaperSlotItem
                 {
-                    if (_engine.LoadWallpaper(_model.ScreenKey, dir))
-                    {
-                        ClearError();
-                        DiscardPendingWpeProps();
-                        _wpePropsExpanded = false;
-                        NotifySceneChanged();
-                        RebuildContentGrid();
-                        RebuildParams();
-                    }
-                    else
-                    {
-                        ShowError(string.IsNullOrEmpty(_engine.ResolvedWallpaperRendererPath())
-                            ? Loc.T("err.wpeNoRenderer")
-                            : Loc.T("err.wallpaper") + entry.DisplayTitle);
-                    }
-                }));
-                shown++;
-                if (shown >= 60) break;
+                    IsBrowseCard = false,
+                    Title = entry.DisplayTitle,
+                    Directory = entry.Directory,
+                    PreviewPath = entry.PreviewPath,
+                    IsActive = isActive
+                });
             }
 
             // Trailing "+ Browse folder" dashed card
-            grid.Children.Add(MakeDashedActionCard(Loc.T("wpe.browseCard"), BrowseWallpaperFolder));
-            _contentHost.Children.Add(grid);
-
-            if (_wallpapers.Count == 0)
+            slots.Add(new WallpaperSlotItem
             {
-                _contentHost.Children.Add(new TextBlock
+                IsBrowseCard = true,
+                Title = Loc.T("wpe.browseCard")
+            });
+
+            int rowCount = (slots.Count + 1) / 2;
+            var rows = new List<WallpaperRowItem>(rowCount);
+            int gen = _gridGeneration;
+            for (int i = 0; i < slots.Count; i += 2)
+            {
+                rows.Add(new WallpaperRowItem
                 {
-                    Text = Loc.T("wpe.empty"),
-                    FontSize = 11,
-                    Foreground = UiIcons.FreezeBrush("#64748B"),
-                    TextWrapping = TextWrapping.Wrap,
-                    Margin = new Thickness(4, 10, 4, 4)
+                    Owner = this,
+                    Generation = gen,
+                    Left = slots[i],
+                    Right = (i + 1 < slots.Count) ? slots[i + 1] : null
                 });
             }
+
+            _contentScroll.Visibility = Visibility.Collapsed;
+            _wallpaperList.ItemsSource = rows;
+            _wallpaperList.Visibility = Visibility.Visible;
+        }
+
+        private UIElement BuildWallpaperSlotVisual(WallpaperSlotItem slot, int gen)
+        {
+            if (slot == null) return null;
+            if (slot.IsBrowseCard)
+                return MakeDashedActionCard(slot.Title, BrowseWallpaperFolder);
+
+            BitmapSource cachedThumb = TryGetCachedThumb(slot.PreviewPath);
+            string dir = slot.Directory;
+            string title = slot.Title;
+            Border unusedBox;
+            return MakeThumbCard(
+                title,
+                cachedThumb,
+                cachedThumb == null ? slot.PreviewPath : null,
+                "#38BDF8",
+                slot.IsActive,
+                out unusedBox,
+                delegate { LoadWallpaperAsync(dir, title); },
+                gen);
+        }
+
+        private void LoadWallpaperAsync(string dir, string displayTitle)
+        {
+            if (_model == null || _engine == null || string.IsNullOrWhiteSpace(dir)) return;
+            string screenKey = _model.ScreenKey;
+            ContentEngine engine = _engine;
+            int loadGen = ++_mediaLoadGen;
+            ClearError();
+            DiscardPendingWpeProps();
+            _wpePropsExpanded = false;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool ok = false;
+                string rendererPath = "";
+                try
+                {
+                    ok = engine.LoadWallpaper(screenKey, dir);
+                    if (!ok) rendererPath = engine.ResolvedWallpaperRendererPath();
+                }
+                catch { ok = false; }
+
+                if (Dispatcher.HasShutdownStarted) return;
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (_model == null || _engine != engine ||
+                            !string.Equals(_model.ScreenKey, screenKey, StringComparison.OrdinalIgnoreCase) ||
+                            loadGen != _mediaLoadGen)
+                            return;
+
+                        if (ok)
+                        {
+                            ClearError();
+                            NotifySceneChanged();
+                            RebuildContentGrid();
+                            RebuildParams();
+                        }
+                        else
+                        {
+                            ShowError(string.IsNullOrEmpty(rendererPath)
+                                ? Loc.T("err.wpeNoRenderer")
+                                : Loc.T("err.wallpaper") + displayTitle);
+                        }
+                    }));
+                }
+                catch { }
+            });
         }
 
         private void BrowseWallpaperFolder()
@@ -548,21 +756,7 @@ namespace LcdFusion.UI
             }
             if (dlg.ShowDialog() == true && !string.IsNullOrWhiteSpace(dlg.FolderName))
             {
-                if (_engine.LoadWallpaper(_model.ScreenKey, dlg.FolderName))
-                {
-                    ClearError();
-                    DiscardPendingWpeProps();
-                    _wpePropsExpanded = false;
-                    NotifySceneChanged();
-                    RebuildContentGrid();
-                    RebuildParams();
-                }
-                else
-                {
-                    ShowError(string.IsNullOrEmpty(_engine.ResolvedWallpaperRendererPath())
-                        ? Loc.T("err.wpeNoRenderer")
-                        : Loc.T("err.wallpaper") + dlg.FolderName);
-                }
+                LoadWallpaperAsync(dlg.FolderName, dlg.FolderName);
             }
         }
 
@@ -579,6 +773,7 @@ namespace LcdFusion.UI
             Border unusedBox;
             grid.Children.Add(MakeThumbCard(Loc.T("local.pureDark"), null, null, isSolid ? solidHex : "#1E293B", isSolid, out unusedBox, delegate
             {
+                _mediaLoadGen++;
                 ClearError();
                 DiscardPendingWpeProps();
                 System.Drawing.Color curBg = _engine.GetSceneSnapshot(_model.ScreenKey).BgColor;
@@ -589,11 +784,21 @@ namespace LcdFusion.UI
                 RebuildParams();
             }));
 
-            // Recent local files
+            // Recent local files (File.Exists checked off the UI thread so disconnected network/USB paths never stall WPF)
+            List<string> uncachedPaths = null;
             for (int i = 0; i < _recentLocalFiles.Count; i++)
             {
                 string filePath = _recentLocalFiles[i];
-                if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) continue;
+                if (string.IsNullOrWhiteSpace(filePath)) continue;
+
+                bool exists;
+                if (!_localFileExistsCache.TryGetValue(filePath, out exists))
+                {
+                    if (uncachedPaths == null) uncachedPaths = new List<string>();
+                    uncachedPaths.Add(filePath);
+                    continue;
+                }
+                if (!exists) continue;
 
                 bool isActive = (scene.Background == BackgroundKind.Image || scene.Background == BackgroundKind.Gif) &&
                                 string.Equals(scene.MediaPath, filePath, StringComparison.OrdinalIgnoreCase);
@@ -603,24 +808,92 @@ namespace LcdFusion.UI
 
                 grid.Children.Add(MakeThumbCard(fileName, cachedThumb, cachedThumb == null ? capturedPath : null, "#818CF8", isActive, out unusedBox, delegate
                 {
-                    if (_engine.LoadMediaAuto(_model.ScreenKey, capturedPath))
-                    {
-                        ClearError();
-                        DiscardPendingWpeProps();
-                        NotifySceneChanged();
-                        RebuildContentGrid();
-                        RebuildParams();
-                    }
-                    else
-                    {
-                        ShowError(Loc.T("err.image") + fileName);
-                    }
+                    LoadMediaAutoAsync(capturedPath, notifyRecentFile: false);
                 }));
             }
 
             // Trailing "+ Pick file" dashed card (unified Image + GIF)
             grid.Children.Add(MakeDashedActionCard(Loc.T("local.pickFile"), PickLocalFile));
             _contentHost.Children.Add(grid);
+
+            if (uncachedPaths != null && uncachedPaths.Count > 0)
+            {
+                int capturedGen = _gridGeneration;
+                List<string> batch = uncachedPaths;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    var results = new List<KeyValuePair<string, bool>>(batch.Count);
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        if (Volatile.Read(ref _gridGeneration) != capturedGen || Dispatcher.HasShutdownStarted)
+                            return;
+                        bool ex = false;
+                        try { ex = File.Exists(batch[i]); } catch { ex = false; }
+                        results.Add(new KeyValuePair<string, bool>(batch[i], ex));
+                    }
+                    if (Dispatcher.HasShutdownStarted) return;
+                    try
+                    {
+                        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
+                        {
+                            bool anyNewExisting = false;
+                            for (int i = 0; i < results.Count; i++)
+                            {
+                                _localFileExistsCache[results[i].Key] = results[i].Value;
+                                if (results[i].Value) anyNewExisting = true;
+                            }
+                            if (anyNewExisting && _activeTab == ContentTab.Local && _gridGeneration == capturedGen && _model != null && _engine != null)
+                                RebuildContentGrid();
+                        }));
+                    }
+                    catch { }
+                });
+            }
+        }
+
+        private void LoadMediaAutoAsync(string filePath, bool notifyRecentFile)
+        {
+            if (_model == null || _engine == null || string.IsNullOrWhiteSpace(filePath)) return;
+            string screenKey = _model.ScreenKey;
+            ContentEngine engine = _engine;
+            string fileName = System.IO.Path.GetFileName(filePath);
+            int loadGen = ++_mediaLoadGen;
+            ClearError();
+            DiscardPendingWpeProps();
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool ok = false;
+                try { ok = engine.LoadMediaAuto(screenKey, filePath); }
+                catch { ok = false; }
+
+                if (Dispatcher.HasShutdownStarted) return;
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (_model == null || _engine != engine ||
+                            !string.Equals(_model.ScreenKey, screenKey, StringComparison.OrdinalIgnoreCase) ||
+                            loadGen != _mediaLoadGen)
+                            return;
+
+                        if (ok)
+                        {
+                            _localFileExistsCache[filePath] = true;
+                            ClearError();
+                            if (notifyRecentFile && RecentFileAdded != null) RecentFileAdded(filePath);
+                            NotifySceneChanged();
+                            RebuildContentGrid();
+                            RebuildParams();
+                        }
+                        else
+                        {
+                            ShowError(Loc.T("err.image") + fileName);
+                        }
+                    }));
+                }
+                catch { }
+            });
         }
 
         private void PickLocalFile()
@@ -632,19 +905,7 @@ namespace LcdFusion.UI
             };
             if (dlg.ShowDialog() == true && !string.IsNullOrWhiteSpace(dlg.FileName))
             {
-                if (_engine.LoadMediaAuto(_model.ScreenKey, dlg.FileName))
-                {
-                    ClearError();
-                    DiscardPendingWpeProps();
-                    if (RecentFileAdded != null) RecentFileAdded(dlg.FileName);
-                    NotifySceneChanged();
-                    RebuildContentGrid();
-                    RebuildParams();
-                }
-                else
-                {
-                    ShowError(Loc.T("err.image") + System.IO.Path.GetFileName(dlg.FileName));
-                }
+                LoadMediaAutoAsync(dlg.FileName, notifyRecentFile: true);
             }
         }
 
@@ -653,6 +914,7 @@ namespace LcdFusion.UI
         private void RebuildParams()
         {
             FlushPendingWpeProps();
+            _wpeMetaGen++;
             _paramsHost.Children.Clear();
             if (_model == null || _engine == null) return;
 
@@ -743,7 +1005,7 @@ namespace LcdFusion.UI
                 {
                     using (var cd = new System.Windows.Forms.ColorDialog { FullOpen = true, Color = currentCol })
                     {
-                        if (cd.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                        if (ShowOwnedColorDialog(cd) == System.Windows.Forms.DialogResult.OK)
                         {
                             System.Drawing.Color picked = cd.Color;
                             _engine.Edit(_model.ScreenKey, s =>
@@ -767,10 +1029,41 @@ namespace LcdFusion.UI
             // 3. Inline Wallpaper Engine Custom Properties (ONLY when current WE wallpaper has properties)
             if (scene.Background == BackgroundKind.Wallpaper && !string.IsNullOrEmpty(scene.MediaPath))
             {
-                WallpaperEntry entry = WallpaperCatalog.TryLoadWallpaperDir(scene.MediaPath);
-                if (entry != null && entry.Properties.Count > 0)
+                WallpaperEntry entry;
+                if (_wallpaperEntryCache.TryGetValue(scene.MediaPath, out entry))
                 {
-                    BuildInlineWallpaperProperties(scene, entry);
+                    if (entry != null && entry.Properties.Count > 0)
+                    {
+                        BuildInlineWallpaperProperties(scene, entry);
+                    }
+                }
+                else
+                {
+                    string mediaPath = scene.MediaPath;
+                    string screenKey = _model.ScreenKey;
+                    int metaGen = _wpeMetaGen;
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        WallpaperEntry loaded = null;
+                        try { loaded = WallpaperCatalog.TryLoadWallpaperDir(mediaPath); }
+                        catch { loaded = null; }
+
+                        if (Dispatcher.HasShutdownStarted) return;
+                        try
+                        {
+                            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
+                            {
+                                _wallpaperEntryCache[mediaPath] = loaded;
+                                if (metaGen == _wpeMetaGen && _model != null &&
+                                    string.Equals(_model.ScreenKey, screenKey, StringComparison.OrdinalIgnoreCase) &&
+                                    loaded != null && loaded.Properties.Count > 0)
+                                {
+                                    RebuildParams();
+                                }
+                            }));
+                        }
+                        catch { }
+                    });
                 }
             }
 
@@ -1055,7 +1348,7 @@ namespace LcdFusion.UI
                     {
                         using (var cd = new System.Windows.Forms.ColorDialog { FullOpen = true, Color = parsed })
                         {
-                            if (cd.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                            if (ShowOwnedColorDialog(cd) == System.Windows.Forms.DialogResult.OK)
                             {
                                 string wire = string.Format(CultureInfo.InvariantCulture, "{0:0.###} {1:0.###} {2:0.###}",
                                     cd.Color.R / 255.0, cd.Color.G / 255.0, cd.Color.B / 255.0);
@@ -1148,7 +1441,7 @@ namespace LcdFusion.UI
 
         // ---- Micro UI Factories -----------------------------------------------------
 
-        private Border MakeThumbCard(string title, BitmapSource thumb, string asyncFilePath, string fallbackHex, bool active, out Border previewBox, Action onClick)
+        private Border MakeThumbCard(string title, BitmapSource thumb, string asyncFilePath, string fallbackHex, bool active, out Border previewBox, Action onClick, int? thumbGen = null)
         {
             var card = new Border
             {
@@ -1208,7 +1501,7 @@ namespace LcdFusion.UI
                     VerticalAlignment = VerticalAlignment.Center
                 };
                 if (!string.IsNullOrWhiteSpace(asyncFilePath))
-                    QueueAsyncThumbDecode(asyncFilePath, previewBox, _gridGeneration);
+                    QueueAsyncThumbDecode(asyncFilePath, previewBox, thumbGen ?? _gridGeneration);
             }
             stack.Children.Add(previewBox);
 
@@ -1502,6 +1795,19 @@ namespace LcdFusion.UI
         {
             _errorBanner.Text = "";
             _errorBanner.Visibility = Visibility.Collapsed;
+        }
+
+        private sealed class Win32WindowOwner : System.Windows.Forms.IWin32Window
+        {
+            public IntPtr Handle { get; private set; }
+            public Win32WindowOwner(IntPtr handle) { Handle = handle; }
+        }
+
+        private System.Windows.Forms.DialogResult ShowOwnedColorDialog(System.Windows.Forms.ColorDialog dialog)
+        {
+            Window host = Window.GetWindow(this);
+            IntPtr hwnd = host != null ? new System.Windows.Interop.WindowInteropHelper(host).Handle : IntPtr.Zero;
+            return hwnd != IntPtr.Zero ? dialog.ShowDialog(new Win32WindowOwner(hwnd)) : dialog.ShowDialog();
         }
 
         private void NotifySceneChanged()

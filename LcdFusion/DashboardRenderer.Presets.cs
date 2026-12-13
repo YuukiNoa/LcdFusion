@@ -150,11 +150,9 @@ namespace LcdFusion
 
             // Center cap
             float capR = Math.Max(3f, diam * 0.042f);
-            using (var capBr = new SolidBrush(accent))
-                g.FillEllipse(capBr, cx - capR, cy - capR, capR * 2f, capR * 2f);
+            g.FillEllipse(Cache.GetBrush(accent), cx - capR, cy - capR, capR * 2f, capR * 2f);
             float dotR = capR * 0.45f;
-            using (var dotBr = new SolidBrush(CanvasBgTop))
-                g.FillEllipse(dotBr, cx - dotR, cy - dotR, dotR * 2f, dotR * 2f);
+            g.FillEllipse(Cache.GetBrush(CanvasBgTop), cx - dotR, cy - dotR, dotR * 2f, dotR * 2f);
         }
 
         private static void DrawClockHand(Graphics g, float cx, float cy, double angleRad, float length, float tail, float width, Color color)
@@ -169,10 +167,9 @@ namespace LcdFusion
 
         private static void DrawChronoCard(Graphics g, RectangleF rect, string title, string value, string sub, Color valueColor)
         {
-            using (var bg = new SolidBrush(Color.FromArgb(30, 255, 255, 255)))
-                FillRoundedRect(g, bg, rect.X, rect.Y, rect.Width, rect.Height, Math.Min(10f, rect.Height * 0.16f));
+            float rad = Math.Min(10f, rect.Height * 0.16f);
             using (var pen = new Pen(Color.FromArgb(45, 255, 255, 255), 1f))
-                DrawRoundedRect(g, pen, rect.X, rect.Y, rect.Width, rect.Height, Math.Min(10f, rect.Height * 0.16f));
+                FillAndDrawRoundedRect(g, Cache.GetBrush(Color.FromArgb(30, 255, 255, 255)), pen, rect.X, rect.Y, rect.Width, rect.Height, rad);
 
             float cx = rect.X + rect.Width * 0.5f;
             float valPx = Math.Max(10f, Math.Min(rect.Height * 0.38f, rect.Width * 0.32f));
@@ -398,10 +395,8 @@ namespace LcdFusion
         {
             if (w < 12f || h < 10f) return;
             float rad = h * 0.5f;
-            using (var fill = new SolidBrush(Color.FromArgb(125, 10, 14, 26)))
-                FillRoundedRect(g, fill, x, y, w, h, rad);
             using (var pen = new Pen(ColorAlpha(rimColor, 130), 1f))
-                DrawRoundedRect(g, pen, x, y, w, h, rad);
+                FillAndDrawRoundedRect(g, Cache.GetBrush(Color.FromArgb(125, 10, 14, 26)), pen, x, y, w, h, rad);
             float px = Math.Max(7.5f, Math.Min(h * 0.46f, w * 0.19f));
             DrawTextCentered(g, text, x + w * 0.5f, y + h * 0.5f, px, FontStyle.Bold, TextPrimary);
         }
@@ -657,9 +652,8 @@ namespace LcdFusion
             float rad = Math.Min(12f, Math.Min(rect.Width, rect.Height) * 0.18f);
 
             using (var bg = new LinearGradientBrush(rect, Color.FromArgb(32, 255, 255, 255), Color.FromArgb(14, 255, 255, 255), 135f))
-                FillRoundedRect(g, bg, rect.X, rect.Y, rect.Width, rect.Height, rad);
             using (var border = new Pen(Color.FromArgb(46, 255, 255, 255), 1f))
-                DrawRoundedRect(g, border, rect.X, rect.Y, rect.Width, rect.Height, rad);
+                FillAndDrawRoundedRect(g, bg, border, rect.X, rect.Y, rect.Width, rect.Height, rad);
 
             float padX = Math.Max(6f, rect.Width * 0.10f);
             float padY = Math.Max(5f, rect.Height * 0.10f);
@@ -668,8 +662,7 @@ namespace LcdFusion
 
             // Status dot + title
             float dotD = Math.Max(4f, titlePx * 0.52f);
-            using (var dotBr = new SolidBrush(color))
-                g.FillEllipse(dotBr, rect.X + padX, rect.Y + padY + titlePx * 0.24f, dotD, dotD);
+            g.FillEllipse(Cache.GetBrush(color), rect.X + padX, rect.Y + padY + titlePx * 0.24f, dotD, dotD);
             DrawTextLeft(g, title, rect.X + padX + dotD + 4f, rect.Y + padY + titlePx * 0.5f, titlePx, FontStyle.Bold, TextMuted);
 
             // Big value
@@ -679,11 +672,9 @@ namespace LcdFusion
             float barH = Math.Max(3f, rect.Height * 0.075f);
             float barY = rect.Bottom - padY - barH;
             float barW = Math.Max(10f, rect.Width - padX * 2f);
-            using (var trk = new SolidBrush(Color.FromArgb(36, 255, 255, 255)))
-                FillRoundedRect(g, trk, rect.X + padX, barY, barW, barH, barH * 0.5f);
+            FillRoundedRect(g, Cache.GetBrush(Color.FromArgb(36, 255, 255, 255)), rect.X + padX, barY, barW, barH, barH * 0.5f);
             float fillW = Math.Max(barH, (float)(barW * Clamp01(frac)));
-            using (var fill = new SolidBrush(color))
-                FillRoundedRect(g, fill, rect.X + padX, barY, fillW, barH, barH * 0.5f);
+            FillRoundedRect(g, Cache.GetBrush(color), rect.X + padX, barY, fillW, barH, barH * 0.5f);
 
             if (rect.Height >= 48f && rect.Width >= 72f && !string.IsNullOrEmpty(sub))
                 DrawTextRight(g, sub, rect.Right - padX, rect.Y + padY + titlePx * 0.5f, Math.Max(6.5f, titlePx * 0.90f), FontStyle.Bold, ColorAlpha(color, 215));
@@ -739,8 +730,7 @@ namespace LcdFusion
 
                     float bh = Math.Max(6f, rowH * 0.28f);
                     float by = ry + rowH * 0.56f;
-                    using (var trk = new SolidBrush(Color.FromArgb(34, 255, 255, 255)))
-                        FillRoundedRect(g, trk, r.Left, by, r.Width, bh, bh * 0.5f);
+                    FillRoundedRect(g, Cache.GetBrush(Color.FromArgb(34, 255, 255, 255)), r.Left, by, r.Width, bh, bh * 0.5f);
 
                     float fw = Math.Max(bh, (float)(r.Width * Math.Max(0.06, fracs[i])));
                     Color cHot = ThermalColor(fracs[i], accent);
@@ -805,13 +795,11 @@ namespace LcdFusion
             if (!roundMask)
             {
                 float u = Math.Max(2f, Math.Min(5f, Math.Min(r.Width, r.Height) * 0.022f));
-                using (var br = new SolidBrush(accent))
-                {
-                    g.FillRectangle(br, r.Left + u, r.Top, r.Width - u * 2f, u);
-                    g.FillRectangle(br, r.Left + u, r.Bottom - u, r.Width - u * 2f, u);
-                    g.FillRectangle(br, r.Left, r.Top + u, u, r.Height - u * 2f);
-                    g.FillRectangle(br, r.Right - u, r.Top + u, u, r.Height - u * 2f);
-                }
+                SolidBrush br = Cache.GetBrush(accent);
+                g.FillRectangle(br, r.Left + u, r.Top, r.Width - u * 2f, u);
+                g.FillRectangle(br, r.Left + u, r.Bottom - u, r.Width - u * 2f, u);
+                g.FillRectangle(br, r.Left, r.Top + u, u, r.Height - u * 2f);
+                g.FillRectangle(br, r.Right - u, r.Top + u, u, r.Height - u * 2f);
             }
 
             float pad = Math.Max(7f, Math.Min(r.Width, r.Height) * 0.08f);
@@ -892,18 +880,33 @@ namespace LcdFusion
         private static void DrawPixelHeart(Graphics g, float x, float y, float size, Color color)
         {
             float p = Math.Max(1f, size / 5f);
-            using (var br = new SolidBrush(color))
-            {
-                g.FillRectangle(br, x + p, y, p, p);
-                g.FillRectangle(br, x + p * 3f, y, p, p);
-                g.FillRectangle(br, x, y + p, p * 5f, p);
-                g.FillRectangle(br, x + p * 0.5f, y + p * 2f, p * 4f, p);
-                g.FillRectangle(br, x + p * 1.5f, y + p * 3f, p * 2f, p);
-                g.FillRectangle(br, x + p * 2f, y + p * 4f, p, p);
-            }
+            SolidBrush br = Cache.GetBrush(color);
+            g.FillRectangle(br, x + p, y, p, p);
+            g.FillRectangle(br, x + p * 3f, y, p, p);
+            g.FillRectangle(br, x, y + p, p * 5f, p);
+            g.FillRectangle(br, x + p * 0.5f, y + p * 2f, p * 4f, p);
+            g.FillRectangle(br, x + p * 1.5f, y + p * 3f, p * 2f, p);
+            g.FillRectangle(br, x + p * 2f, y + p * 4f, p, p);
         }
 
         // ---- Additional Shared Helpers ----------------------------------------------
+
+        private static void FillAndDrawRoundedRect(Graphics g, System.Drawing.Brush brush, Pen pen, float x, float y, float w, float h, float r)
+        {
+            if (w <= 0 || h <= 0) return;
+            float d = Math.Min(r * 2f, Math.Min(w, h));
+            if (d < 1f)
+            {
+                g.FillRectangle(brush, x, y, w, h);
+                g.DrawRectangle(pen, x, y, w, h);
+                return;
+            }
+            using (var path = CreateRoundedRectPath(x, y, w, h, d))
+            {
+                g.FillPath(brush, path);
+                g.DrawPath(pen, path);
+            }
+        }
 
         private static void DrawRoundedRect(Graphics g, Pen pen, float x, float y, float w, float h, float r)
         {

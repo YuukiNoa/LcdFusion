@@ -12,7 +12,7 @@ namespace LcdFusion.Drivers.Usb
     /// Status-Link (Bulk OUT 0x02 / IN 0x82) queries model/resolution and sets backlight;
     /// Panel-Link (Bulk OUT 0x01) streams raw RGB565 little-endian frames with 1.0s keepalive.
     /// </summary>
-    internal sealed class UsbBeadaPanelDriver : ILcdDriver, IDynamicPanelDriver
+    internal sealed class UsbBeadaPanelDriver : ILcdDriver, IRefreshableDriver, IDynamicPanelDriver
     {
         public event Action PanelChanged;
         public const ushort VendorId = 0x4E58;
@@ -23,9 +23,9 @@ namespace LcdFusion.Drivers.Usb
 
         private readonly object _sync = new object();
         private readonly Func<IUsbBulkTransport> _transportFactory;
-        private readonly KeepaliveScheduler _keepalive;
         private IUsbBulkTransport _usb;
         private byte[] _lastRgb565;
+        private int _lastRgb565Len;
         private bool _initialized;
         private bool _streamStarted;
         private bool _disposed;
@@ -41,7 +41,6 @@ namespace LcdFusion.Drivers.Usb
             NativeHeight = height;
             DisplayName = "BeadaPanel";
             _transportFactory = transportFactory ?? (() => UsbBulkTransport.Open(VendorId, ProductId, 0, SerialNumber));
-            _keepalive = new KeepaliveScheduler("BeadaKeepalive", 1000, ResendLastFrame);
 
             Capabilities = new DriverCapabilities
             {
@@ -62,8 +61,9 @@ namespace LcdFusion.Drivers.Usb
         public int NativeWidth { get; private set; }
         public int NativeHeight { get; private set; }
         public DriverCapabilities Capabilities { get; }
-        public bool IsConnected { get { return _usb != null && _usb.IsOpen; } }
+        public bool IsConnected { get { IUsbBulkTransport u = _usb; return !_disposed && u != null && u.IsOpen; } }
         public int Brightness { get { return _brightness; } }
+        public int RefreshIntervalMs { get { return 1000; } }
 
         internal static ushort ComputeOnesComplementChecksum(byte[] data, int offset, int length)
         {
@@ -158,9 +158,8 @@ namespace LcdFusion.Drivers.Usb
                         if (_lastRgb565 == null || _lastRgb565.Length != needed)
                             _lastRgb565 = new byte[needed];
                         PixelEncoders.ToRgb565Into(bgra, width, height, bigEndian: false, _lastRgb565, 0);
+                        _lastRgb565Len = needed;
                         _usb.WriteBulk(EpPanelOut, _lastRgb565, 0, needed, 3000);
-                        _keepalive.Touch();
-                        _keepalive.Start();
                         result = new DirectSendResult(true, DisplayName + " active.");
                     }
                 }
@@ -226,12 +225,24 @@ namespace LcdFusion.Drivers.Usb
             _usb.WriteBulk(EpStatusOut, bl, 0, bl.Length, 2000);
         }
 
-        private void ResendLastFrame()
+        public DirectSendResult RefreshCurrentFrame()
         {
+            if (_disposed) return new DirectSendResult(false, "Driver disposed.");
             lock (_sync)
             {
-                if (_disposed || _usb == null || !_usb.IsOpen || _lastRgb565 == null) return;
-                try { _usb.WriteBulk(EpPanelOut, _lastRgb565, 0, _lastRgb565.Length, 2000); } catch { }
+                if (_disposed || _lastRgb565 == null || _lastRgb565Len <= 0)
+                    return new DirectSendResult(true, DisplayName + " idle.");
+                try
+                {
+                    EnsureInitializedLocked();
+                    _usb.WriteBulk(EpPanelOut, _lastRgb565, 0, _lastRgb565Len, 2000);
+                    return new DirectSendResult(true, DisplayName + " active.");
+                }
+                catch (Exception ex)
+                {
+                    ResetLocked();
+                    return new DirectSendResult(false, ex.Message);
+                }
             }
         }
 
@@ -242,9 +253,9 @@ namespace LcdFusion.Drivers.Usb
 
         public void Stop()
         {
-            _keepalive.Stop();
             lock (_sync)
             {
+                _lastRgb565Len = 0;
                 if (_usb != null && _usb.IsOpen && _streamStarted)
                 {
                     try
@@ -270,7 +281,6 @@ namespace LcdFusion.Drivers.Usb
         {
             _disposed = true;
             Stop();
-            _keepalive.Dispose();
         }
     }
 

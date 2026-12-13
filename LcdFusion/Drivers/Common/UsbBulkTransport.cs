@@ -35,13 +35,14 @@ namespace LcdFusion.Drivers.Common
         public static UsbBulkTransport Open(ushort vid, ushort pid, int interfaceNumber = 0, string serialNumber = null, int deviceIndex = 0)
         {
             UsbRegistry matched = null;
+            bool requireSerial = !string.IsNullOrEmpty(serialNumber);
             int seenIndex = 0;
 
             foreach (UsbRegistry reg in UsbDevice.AllDevices)
             {
                 if (reg.Vid != vid || reg.Pid != pid) continue;
 
-                if (!string.IsNullOrEmpty(serialNumber))
+                if (requireSerial)
                 {
                     string sn = "";
                     try
@@ -52,8 +53,11 @@ namespace LcdFusion.Drivers.Common
                     }
                     catch { }
 
-                    if (!string.IsNullOrEmpty(sn) && !string.Equals(sn, serialNumber, StringComparison.OrdinalIgnoreCase))
+                    if (string.IsNullOrEmpty(sn) || !string.Equals(sn, serialNumber, StringComparison.OrdinalIgnoreCase))
                         continue;
+
+                    matched = reg;
+                    break;
                 }
 
                 if (seenIndex == deviceIndex)
@@ -69,6 +73,13 @@ namespace LcdFusion.Drivers.Common
             {
                 if (!matched.Open(out dev) || dev == null)
                     throw new IOException(string.Format("Failed to open USB device {0:X4}:{1:X4}: {2}", vid, pid, UsbDevice.LastErrorString));
+            }
+            else if (requireSerial || deviceIndex > 0)
+            {
+                string detail = requireSerial
+                    ? string.Format(" (serial '{0}')", serialNumber)
+                    : string.Format(" (index {0})", deviceIndex);
+                throw new IOException(string.Format("USB device {0:X4}:{1:X4}{2} not found.", vid, pid, detail));
             }
             else
             {
@@ -176,6 +187,9 @@ namespace LcdFusion.Drivers.Common
 
         public int ControlTransfer(byte requestType, byte request, ushort value, ushort index, byte[] buffer, int length, int timeoutMs = 2000)
         {
+            // Note: LibUsbDotNet 2.x UsbDevice.ControlTransfer does not expose a per-call timeout overload
+            // (it uses the library default control timeout); timeoutMs is retained on IUsbBulkTransport for mock/future transports.
+            _ = timeoutMs;
             lock (_ioLock)
             {
                 EnsureOpen();

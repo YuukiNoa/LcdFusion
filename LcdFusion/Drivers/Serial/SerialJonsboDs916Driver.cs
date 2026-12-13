@@ -10,14 +10,13 @@ namespace LcdFusion.Drivers.Serial
     /// Clean-room driver for JONSBO DS916 9.16" ("HLVMAX" firmware, 33C3:F101, 462x1920).
     /// 115200 baud no flow control, F0 A5 5A 0F handshake, raw baseline JPEG (<= 256 KB), 0.5s keepalive resend.
     /// </summary>
-    internal sealed class SerialJonsboDs916Driver : SerialPanelBase
+    internal sealed class SerialJonsboDs916Driver : SerialPanelBase, IRefreshableDriver
     {
         public const ushort VendorId = 0x33C3;
         public const ushort ProductId = 0xF101;
         private const int MaxJpegBytes = 256 * 1024;
 
         private static readonly byte[] HandshakePacket = { 0xF0, 0xA5, 0x5A, 0x0F };
-        private readonly KeepaliveScheduler _keepalive;
         private byte[] _lastJpeg;
 
         public SerialJonsboDs916Driver(string screenKey, string portName, string serialNumber = "", Func<ISerialTransport> transportFactory = null)
@@ -32,8 +31,9 @@ namespace LcdFusion.Drivers.Serial
                     StreamIntervalMs = 83
                 }, transportFactory)
         {
-            _keepalive = new KeepaliveScheduler("Ds916Keepalive", 500, ResendLastJpeg);
         }
+
+        public int RefreshIntervalMs { get { return 500; } }
 
         protected override bool UseRtsCts { get { return false; } }
 
@@ -65,29 +65,38 @@ namespace LcdFusion.Drivers.Serial
             byte[] jpeg = ImageEncoders.EncodeJpeg(bgra, width, height, MaxJpegBytes, 90);
             port.Write(jpeg, 0, jpeg.Length);
             _lastJpeg = jpeg;
-            _keepalive.Touch();
-            _keepalive.Start();
         }
 
-        private void ResendLastJpeg()
+        public DirectSendResult RefreshCurrentFrame()
         {
+            if (Disposed) return new DirectSendResult(false, "Driver disposed.");
             lock (Sync)
             {
-                if (Disposed || Port == null || !Port.IsOpen || _lastJpeg == null) return;
-                try { Port.Write(_lastJpeg, 0, _lastJpeg.Length); } catch { }
+                if (Disposed || _lastJpeg == null)
+                    return new DirectSendResult(true, DisplayName + " idle.");
+                try
+                {
+                    EnsureOpenLocked();
+                    Port.Write(_lastJpeg, 0, _lastJpeg.Length);
+                    return new DirectSendResult(true, DisplayName + " active.");
+                }
+                catch (Exception ex)
+                {
+                    ResetLocked();
+                    return new DirectSendResult(false, ex.Message);
+                }
             }
         }
 
         public override void Stop()
         {
-            _keepalive.Stop();
+            lock (Sync) { _lastJpeg = null; }
             base.Stop();
         }
 
         public override void Dispose()
         {
             base.Dispose();
-            _keepalive.Dispose();
         }
     }
 

@@ -73,13 +73,19 @@ namespace LcdFusion.Drivers.Serial
             port.Write(cmd, 0, cmd.Length);
         }
 
+        private byte[] _pixelBuf;
+
         protected override void OnSendRegion(ISerialTransport port, byte[] bgra, int width, int height, Rectangle region)
         {
             byte[] hdr = BuildBitmapCommand(region.X, region.Y, region.X + region.Width - 1, region.Y + region.Height - 1);
             port.Write(hdr, 0, hdr.Length);
 
-            byte[] pixels = PixelEncoders.ToRgb565(bgra, width, height, bigEndian: false, region: region);
-            port.Write(pixels, 0, pixels.Length);
+            int needed = region.Width * region.Height * 2;
+            if (_pixelBuf == null || _pixelBuf.Length < needed)
+                _pixelBuf = new byte[needed];
+            int written = PixelEncoders.ToRgb565Into(bgra, width, height, bigEndian: false, _pixelBuf, 0, region);
+            if (written > 0)
+                port.Write(_pixelBuf, 0, written);
         }
 
         protected override void OnScreenOff(ISerialTransport port)

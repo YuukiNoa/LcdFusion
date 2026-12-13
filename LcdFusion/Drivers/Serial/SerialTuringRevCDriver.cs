@@ -178,20 +178,122 @@ namespace LcdFusion.Drivers.Serial
             port.Write(pkt, 0, pkt.Length);
         }
 
+        private byte[] _rawBuf;
+        private byte[] _packedBuf;
+        private readonly byte[] _statusBuf = new byte[64];
+
+        private static int Pack250BlocksInto(byte[] message, int messageLen, ref byte[] packed)
+        {
+            if (message == null || messageLen <= 0)
+            {
+                if (packed == null || packed.Length < BlockSize)
+                    packed = new byte[BlockSize];
+                Array.Clear(packed, 0, BlockSize);
+                return BlockSize;
+            }
+            int blockCount = (messageLen + ChunkPayload - 1) / ChunkPayload;
+            int totalLen = blockCount * BlockSize;
+            if (packed == null || packed.Length < totalLen)
+                packed = new byte[totalLen];
+
+            int srcOff = 0;
+            for (int b = 0; b < blockCount; b++)
+            {
+                int dstOff = b * BlockSize;
+                int copy = Math.Min(ChunkPayload, messageLen - srcOff);
+                Buffer.BlockCopy(message, srcOff, packed, dstOff, copy);
+                if (copy < ChunkPayload)
+                    Array.Clear(packed, dstOff + copy, ChunkPayload - copy);
+                packed[dstOff + ChunkPayload] = 0x00;
+                srcOff += copy;
+            }
+            return totalLen;
+        }
+
+        private int BuildFullFramePacked(byte[] bgra, int width, int height)
+        {
+            int pixelBytes = width * height * 4;
+            int msgLen = 10 + pixelBytes + 2;
+            if (_rawBuf == null || _rawBuf.Length < msgLen)
+                _rawBuf = new byte[msgLen];
+
+            byte[] msg = _rawBuf;
+            Array.Clear(msg, 0, 10);
+            msg[0] = 0x2C;
+            msg[1] = 0xEF;
+            msg[2] = 0x69;
+            msg[3] = (byte)((pixelBytes >> 24) & 0xFF);
+            msg[4] = (byte)((pixelBytes >> 16) & 0xFF);
+            msg[5] = (byte)((pixelBytes >> 8) & 0xFF);
+            msg[6] = (byte)(pixelBytes & 0xFF);
+            msg[8] = 0xC5;
+            msg[9] = 0xD3;
+            Buffer.BlockCopy(bgra, 0, msg, 10, pixelBytes);
+            msg[10 + pixelBytes] = 0xEF;
+            msg[10 + pixelBytes + 1] = 0x69;
+            return Pack250BlocksInto(msg, msgLen, ref _packedBuf);
+        }
+
+        private int BuildPartialBoxPacked(byte[] bgra, int width, int height, Rectangle region)
+        {
+            int rowBytes = region.Width * 4;
+            int maxMsgLen = 10 + region.Height * (6 + rowBytes) + 10 + 2;
+            if (_rawBuf == null || _rawBuf.Length < maxMsgLen)
+                _rawBuf = new byte[maxMsgLen];
+
+            byte[] msg = _rawBuf;
+            Array.Clear(msg, 0, 10);
+            msg[0] = 0x2D;
+            msg[1] = 0xEF;
+            msg[2] = 0x69;
+            msg[8] = 0xC5;
+            msg[9] = 0xD3;
+            int pos = 10;
+
+            for (int y = region.Y; y < region.Y + region.Height; y++)
+            {
+                int fbOffset = (y * width + region.X) * 4;
+                msg[pos++] = (byte)((fbOffset >> 24) & 0xFF);
+                msg[pos++] = (byte)((fbOffset >> 16) & 0xFF);
+                msg[pos++] = (byte)((fbOffset >> 8) & 0xFF);
+                msg[pos++] = (byte)(fbOffset & 0xFF);
+                msg[pos++] = (byte)((rowBytes >> 8) & 0xFF);
+                msg[pos++] = (byte)(rowBytes & 0xFF);
+                Buffer.BlockCopy(bgra, fbOffset, msg, pos, rowBytes);
+                pos += rowBytes;
+            }
+
+            if ((pos + 2) % ChunkPayload == 1 && region.Width > 0 && region.Height > 0)
+            {
+                int fbOffset = (region.Y * width + region.X) * 4;
+                msg[pos++] = (byte)((fbOffset >> 24) & 0xFF);
+                msg[pos++] = (byte)((fbOffset >> 16) & 0xFF);
+                msg[pos++] = (byte)((fbOffset >> 8) & 0xFF);
+                msg[pos++] = (byte)(fbOffset & 0xFF);
+                msg[pos++] = 0x00;
+                msg[pos++] = 0x04;
+                Buffer.BlockCopy(bgra, fbOffset, msg, pos, 4);
+                pos += 4;
+            }
+
+            msg[pos++] = 0xEF;
+            msg[pos++] = 0x69;
+            return Pack250BlocksInto(msg, pos, ref _packedBuf);
+        }
+
         protected override void OnSendRegion(ISerialTransport port, byte[] bgra, int width, int height, Rectangle region)
         {
             bool isFull = region.X == 0 && region.Y == 0 && region.Width == width && region.Height == height;
-            byte[] pkt = isFull
-                ? BuildFullFramePacket(bgra, width, height)
-                : BuildPartialBoxPacket(bgra, width, height, region);
-            port.Write(pkt, 0, pkt.Length);
+            int pktLen = isFull
+                ? BuildFullFramePacked(bgra, width, height)
+                : BuildPartialBoxPacked(bgra, width, height, region);
+            port.Write(_packedBuf, 0, pktLen);
 
             // Check optional status reply with short timeout (runs on AsyncDriverHost worker thread).
-            byte[] status = new byte[64];
-            int n = port.Read(status, 0, status.Length, 15);
+            int n = port.Read(_statusBuf, 0, _statusBuf.Length, 15);
             if (n > 0)
             {
-                string s = Encoding.ASCII.GetString(status, 0, n);
+                string s = Encoding.ASCII.GetString(_statusBuf, 0, n);
                 if (s.IndexOf("needReSend:1", StringComparison.OrdinalIgnoreCase) >= 0)
                     DirtyTracker.Reset();
             }

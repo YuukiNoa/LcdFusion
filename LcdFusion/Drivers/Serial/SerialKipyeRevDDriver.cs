@@ -71,6 +71,7 @@ namespace LcdFusion.Drivers.Serial
             port.Write(cmd, 0, cmd.Length);
         }
 
+        private byte[] _pixelBuf;
         private byte[] _txBuffer;
 
         protected override void OnSendRegion(ISerialTransport port, byte[] bgra, int width, int height, Rectangle region)
@@ -78,20 +79,23 @@ namespace LcdFusion.Drivers.Serial
             byte[] win = BuildWindowCommand(region.X, region.Y, region.X + region.Width - 1, region.Y + region.Height - 1);
             port.Write(win, 0, win.Length);
 
-            byte[] pixels = PixelEncoders.ToRgb565(bgra, width, height, bigEndian: true, region: region);
+            int needed = region.Width * region.Height * 2;
+            if (_pixelBuf == null || _pixelBuf.Length < needed)
+                _pixelBuf = new byte[needed];
+            int pixelBytes = PixelEncoders.ToRgb565Into(bgra, width, height, bigEndian: true, _pixelBuf, 0, region);
             // Coalesce all 64-byte (0x50 + 63B) packets into one contiguous buffer -> 1 SerialPort.Write instead of ~4,877 syscalls.
             const int payloadSize = 63;
-            int chunks = (pixels.Length + payloadSize - 1) / payloadSize;
-            int totalBytes = pixels.Length + chunks;
+            int chunks = (pixelBytes + payloadSize - 1) / payloadSize;
+            int totalBytes = pixelBytes + chunks;
             if (_txBuffer == null || _txBuffer.Length < totalBytes)
                 _txBuffer = new byte[totalBytes];
 
             int dst = 0;
-            for (int off = 0; off < pixels.Length; off += payloadSize)
+            for (int off = 0; off < pixelBytes; off += payloadSize)
             {
-                int take = Math.Min(payloadSize, pixels.Length - off);
+                int take = Math.Min(payloadSize, pixelBytes - off);
                 _txBuffer[dst++] = 0x50;
-                Buffer.BlockCopy(pixels, off, _txBuffer, dst, take);
+                Buffer.BlockCopy(_pixelBuf, off, _txBuffer, dst, take);
                 dst += take;
             }
             if (dst > 0)

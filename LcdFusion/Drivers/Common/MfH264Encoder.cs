@@ -52,6 +52,9 @@ namespace LcdFusion.Drivers.Common
         private const int MFT_OUTPUT_STREAM_PROVIDES_SAMPLES = 0x00000100;
         private const int MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES = 0x00000200;
 
+        private static readonly object MfInitLock = new object();
+        private static int _mfRefCount;
+
         private readonly int _width;
         private readonly int _height;
         private readonly int _fps;
@@ -60,7 +63,10 @@ namespace LcdFusion.Drivers.Common
         private readonly MemoryStream _outStream = new MemoryStream(65536);
 
         private IMFTransform _mft;
+        private IMFActivate _hwActivate;
         private ICodecAPI _codecApi;
+        private IMFSample _reusableInSample;
+        private IMFMediaBuffer _reusableInBuf;
         private IMFSample _reusableOutSample;
         private IMFMediaBuffer _reusableOutBuf;
         private byte[] _copyChunk = new byte[65536];
@@ -91,8 +97,7 @@ namespace LcdFusion.Drivers.Common
             _fullRange = fullRange;
             _nv12Size = width * height * 3 / 2;
 
-            int hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
-            if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+            AcquireMediaFoundation();
             _mfStarted = true;
 
             try
@@ -107,6 +112,32 @@ namespace LcdFusion.Drivers.Common
             {
                 Dispose();
                 throw;
+            }
+        }
+
+        private static void AcquireMediaFoundation()
+        {
+            lock (MfInitLock)
+            {
+                if (_mfRefCount == 0)
+                {
+                    int hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+                    if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+                }
+                _mfRefCount++;
+            }
+        }
+
+        private static void ReleaseMediaFoundation()
+        {
+            lock (MfInitLock)
+            {
+                if (_mfRefCount <= 0) return;
+                _mfRefCount--;
+                if (_mfRefCount == 0)
+                {
+                    try { MFShutdown(); } catch { }
+                }
             }
         }
 
@@ -138,12 +169,14 @@ namespace LcdFusion.Drivers.Common
                     if (pAct == IntPtr.Zero) continue;
                     IMFActivate act = null;
                     IMFTransform candidate = null;
+                    bool activated = false;
                     try
                     {
                         act = (IMFActivate)Marshal.GetObjectForIUnknown(pAct);
                         Guid iid = IID_IMFTransform;
                         object obj;
                         if (act.ActivateObject(ref iid, out obj) < 0 || obj == null) continue;
+                        activated = true;
                         candidate = (IMFTransform)obj;
 
                         // Skip async-only hardware MFTs (they require IMFMediaEventGenerator event pumping).
@@ -162,6 +195,9 @@ namespace LcdFusion.Drivers.Common
 
                         _mft = candidate;
                         candidate = null;
+                        _hwActivate = act;
+                        act = null;
+                        activated = false;
                         _codecApi = _mft as ICodecAPI;
                         ConfigureCodecApi(bitrateBps);
                         ConfigureMediaTypes(bitrateBps);
@@ -176,6 +212,7 @@ namespace LcdFusion.Drivers.Common
                     finally
                     {
                         if (candidate != null) { try { Marshal.ReleaseComObject(candidate); } catch { } }
+                        if (activated && act != null) { try { act.ShutdownObject(); } catch { } }
                         if (act != null) { try { Marshal.ReleaseComObject(act); } catch { } }
                     }
                 }
@@ -234,6 +271,27 @@ namespace LcdFusion.Drivers.Common
                 ReleaseReusableOutSample();
                 _outputBufSize = neededSize;
             }
+        }
+
+        private void EnsureReusableInSample()
+        {
+            if (_reusableInSample != null && _reusableInBuf != null) return;
+            ReleaseReusableInSample();
+            int hr = MFCreateSample(out _reusableInSample);
+            if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+            hr = MFCreateMemoryBuffer(_nv12Size, out _reusableInBuf);
+            if (hr < 0)
+            {
+                ReleaseReusableInSample();
+                Marshal.ThrowExceptionForHR(hr);
+            }
+            _reusableInSample.AddBuffer(_reusableInBuf);
+        }
+
+        private void ReleaseReusableInSample()
+        {
+            if (_reusableInBuf != null) { try { Marshal.ReleaseComObject(_reusableInBuf); } catch { } _reusableInBuf = null; }
+            if (_reusableInSample != null) { try { Marshal.ReleaseComObject(_reusableInSample); } catch { } _reusableInSample = null; }
         }
 
         private void EnsureReusableOutSample()
@@ -381,49 +439,31 @@ namespace LcdFusion.Drivers.Common
 
             if (forceKeyFrame) ForceKeyFrame();
 
-            IMFSample inSample;
-            CheckHr(MFCreateSample(out inSample));
+            EnsureReusableInSample();
+            IntPtr ptr;
+            int maxLen, curLen;
+            CheckHr(_reusableInBuf.Lock(out ptr, out maxLen, out curLen));
             try
             {
-                IMFMediaBuffer inBuf;
-                CheckHr(MFCreateMemoryBuffer(_nv12Size, out inBuf));
-                try
+                if (maxLen < _nv12Size)
+                    throw new InvalidOperationException("Media Foundation NV12 buffer smaller than required.");
+                fixed (byte* pBgra = bgra)
                 {
-                    IntPtr ptr;
-                    int maxLen, curLen;
-                    CheckHr(inBuf.Lock(out ptr, out maxLen, out curLen));
-                    try
-                    {
-                        if (maxLen < _nv12Size)
-                            throw new InvalidOperationException("Media Foundation NV12 buffer smaller than required.");
-                        fixed (byte* pBgra = bgra)
-                        {
-                            BgraToNv12Core(pBgra, _width, _height, (byte*)ptr, _fullRange);
-                        }
-                    }
-                    finally
-                    {
-                        inBuf.Unlock();
-                    }
-                    inBuf.SetCurrentLength(_nv12Size);
-                    inSample.AddBuffer(inBuf);
+                    BgraToNv12Core(pBgra, _width, _height, (byte*)ptr, _fullRange);
                 }
-                finally
-                {
-                    Marshal.ReleaseComObject(inBuf);
-                }
-
-                long duration100Ns = 10000000L / _fps;
-                inSample.SetSampleTime(_frameIndex * duration100Ns);
-                inSample.SetSampleDuration(duration100Ns);
-                _frameIndex++;
-
-                CheckHr(_mft.ProcessInput(0, inSample, 0));
             }
             finally
             {
-                Marshal.ReleaseComObject(inSample);
+                _reusableInBuf.Unlock();
             }
+            _reusableInBuf.SetCurrentLength(_nv12Size);
+
+            long duration100Ns = 10000000L / _fps;
+            _reusableInSample.SetSampleTime(_frameIndex * duration100Ns);
+            _reusableInSample.SetSampleDuration(duration100Ns);
+            _frameIndex++;
+
+            CheckHr(_mft.ProcessInput(0, _reusableInSample, 0));
 
             return DrainOutput();
         }
@@ -681,6 +721,7 @@ namespace LcdFusion.Drivers.Common
 
         private void ReleaseMftState()
         {
+            ReleaseReusableInSample();
             ReleaseReusableOutSample();
             if (_mft != null)
             {
@@ -689,6 +730,12 @@ namespace LcdFusion.Drivers.Common
                 try { Marshal.ReleaseComObject(_mft); } catch { }
                 _mft = null;
                 _codecApi = null;
+            }
+            if (_hwActivate != null)
+            {
+                try { _hwActivate.ShutdownObject(); } catch { }
+                try { Marshal.ReleaseComObject(_hwActivate); } catch { }
+                _hwActivate = null;
             }
         }
 
@@ -702,15 +749,16 @@ namespace LcdFusion.Drivers.Common
         {
             if (_disposed) return;
             _disposed = true;
-            ReleaseMftState();
+            // Never call Marshal.ReleaseComObject or MFShutdown on the GC finalizer thread.
             if (disposing)
             {
+                ReleaseMftState();
                 try { _outStream.Dispose(); } catch { }
-            }
-            if (_mfStarted)
-            {
-                try { MFShutdown(); } catch { }
-                _mfStarted = false;
+                if (_mfStarted)
+                {
+                    _mfStarted = false;
+                    ReleaseMediaFoundation();
+                }
             }
         }
 

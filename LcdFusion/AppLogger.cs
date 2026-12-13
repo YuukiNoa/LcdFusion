@@ -26,9 +26,15 @@ namespace LcdFusion
         private static readonly string _logPath = Path.Combine(_logsDir, "lcdfusion.log");
         private static readonly string _prevLogPath = Path.Combine(_logsDir, "lcdfusion.prev.log");
 
+        private struct LogWorkItem
+        {
+            public string Line;
+            public ManualResetEventSlim FlushSignal;
+            public bool UrgentFlush;
+        }
+
         private static readonly object WriterInitLock = new object();
-        private static readonly BlockingCollection<string> Queue = new BlockingCollection<string>(QueueCapacity);
-        private static readonly ManualResetEventSlim FlushDone = new ManualResetEventSlim(true);
+        private static readonly BlockingCollection<LogWorkItem> Queue = new BlockingCollection<LogWorkItem>(QueueCapacity);
         private static volatile bool _writerStarted;
         private static volatile bool _stopped;
         private static Thread _writerThread;
@@ -97,13 +103,15 @@ namespace LcdFusion
         public static void Flush(int timeoutMs = 1500)
         {
             if (_stopped || !_writerStarted) return;
-            try
+            using (var signal = new ManualResetEventSlim(false))
             {
-                FlushDone.Reset();
-                if (Queue.TryAdd(FlushSentinel))
-                    FlushDone.Wait(timeoutMs);
+                try
+                {
+                    if (Queue.TryAdd(new LogWorkItem { FlushSignal = signal }))
+                        signal.Wait(timeoutMs);
+                }
+                catch { }
             }
-            catch { }
         }
 
         public static void FlushAndStop()
@@ -200,8 +208,6 @@ namespace LcdFusion
             }
         }
 
-        private const string FlushSentinel = "\0__FLUSH__";
-
         private static void EnsureWriterStarted()
         {
             if (_writerStarted || _stopped) return;
@@ -234,13 +240,11 @@ namespace LcdFusion
                     "{0} [PID:{1} T:{2:D2}] [{3}] [{4}] {5}{6}",
                     ts, CurrentPid, tid, level, cat, message ?? "", Environment.NewLine);
 
-                if (!Queue.TryAdd(line))
+                if (!Queue.TryAdd(new LogWorkItem { Line = line, UrgentFlush = urgentFlush }))
                 {
                     Interlocked.Increment(ref _droppedCount);
                     return;
                 }
-                if (urgentFlush)
-                    Queue.TryAdd(FlushSentinel);
             }
             catch { }
         }
@@ -250,18 +254,28 @@ namespace LcdFusion
             StreamWriter writer = null;
             long currentBytes = 0;
             bool dirEnsured = false;
+            bool hasUnflushedData = false;
             long lastFlushTicks = Stopwatch.GetTimestamp();
-            long flushIntervalTicks = Stopwatch.Frequency / 2; // flush at least every 500ms when idle
+            long flushIntervalTicks = Stopwatch.Frequency / 2; // flush at least every 500ms when dirty
 
             try
             {
                 while (!Queue.IsCompleted)
                 {
-                    string item;
+                    LogWorkItem item;
                     bool gotItem;
                     try
                     {
-                        gotItem = Queue.TryTake(out item, 500);
+                        if (hasUnflushedData)
+                        {
+                            gotItem = Queue.TryTake(out item, 500);
+                        }
+                        else
+                        {
+                            // Block with zero periodic wakeups when all written data is already flushed.
+                            item = Queue.Take();
+                            gotItem = true;
+                        }
                     }
                     catch (InvalidOperationException)
                     {
@@ -270,24 +284,28 @@ namespace LcdFusion
 
                     if (!gotItem)
                     {
-                        if (writer != null)
+                        if (writer != null && hasUnflushedData)
                         {
                             try { writer.Flush(); } catch { }
+                            hasUnflushedData = false;
                             lastFlushTicks = Stopwatch.GetTimestamp();
                         }
                         continue;
                     }
 
-                    if (ReferenceEquals(item, FlushSentinel) || item == FlushSentinel)
+                    if (item.FlushSignal != null)
                     {
-                        if (writer != null)
+                        if (writer != null && hasUnflushedData)
                         {
                             try { writer.Flush(); } catch { }
+                            hasUnflushedData = false;
                             lastFlushTicks = Stopwatch.GetTimestamp();
                         }
-                        FlushDone.Set();
+                        try { item.FlushSignal.Set(); } catch { }
                         continue;
                     }
+
+                    if (item.Line == null) continue;
 
                     try
                     {
@@ -310,33 +328,46 @@ namespace LcdFusion
                                 CurrentPid, dropped, Environment.NewLine);
                             writer.Write(dropNote);
                             currentBytes += Utf8NoBom.GetByteCount(dropNote);
+                            hasUnflushedData = true;
                         }
 
-                        writer.Write(item);
-                        currentBytes += Utf8NoBom.GetByteCount(item);
+                        writer.Write(item.Line);
+                        currentBytes += Utf8NoBom.GetByteCount(item.Line);
+                        hasUnflushedData = true;
 
                         if (currentBytes >= MaxLogBytes)
                         {
                             CloseWriter(ref writer);
+                            hasUnflushedData = false;
                             RotateLogFiles();
                             writer = OpenWriter(out currentBytes);
                         }
-                        else if (Queue.Count == 0 || (Stopwatch.GetTimestamp() - lastFlushTicks) >= flushIntervalTicks)
+                        else if (item.UrgentFlush || Queue.Count == 0 || (Stopwatch.GetTimestamp() - lastFlushTicks) >= flushIntervalTicks)
                         {
                             writer.Flush();
+                            hasUnflushedData = false;
                             lastFlushTicks = Stopwatch.GetTimestamp();
                         }
                     }
                     catch
                     {
                         CloseWriter(ref writer);
+                        hasUnflushedData = false;
                     }
                 }
             }
             finally
             {
                 CloseWriter(ref writer);
-                FlushDone.Set();
+                // Signal any remaining flush waiters if loop exited abruptly.
+                LogWorkItem leftover;
+                while (Queue.TryTake(out leftover))
+                {
+                    if (leftover.FlushSignal != null)
+                    {
+                        try { leftover.FlushSignal.Set(); } catch { }
+                    }
+                }
             }
         }
 

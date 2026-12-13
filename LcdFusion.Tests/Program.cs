@@ -77,6 +77,12 @@ namespace LcdFusion.Tests
             Run("UsbValkyrieMs9132_UyvyAndBgr888FrameEncoding", TestUsbValkyrieMs9132FrameEncodingAndPanelConfig);
             Run("UsbBoWeiWinUsb_BayerDitheredBgr565AndBrightness", TestUsbBoWeiWinUsbBayerAndBrightness);
             Run("UsbThermalrightTrofeo_PacketizeAndVariantDetection", TestUsbThermalrightTrofeoPacketizeAndVariant);
+            Run("AsyncDriverHost_HighFreqPushBgraNoTearing", TestAsyncDriverHostNoBgraTearing);
+            Run("ContentEngine_SinglePreviewSeqAndMultiDirectSeq", TestSinglePreviewSeqAndMultiDirectSeq);
+            Run("ProfileService_FailedBlobMoveAndOrphanCleanup", TestProfileServiceBlobFailureAndOrphanCleanup);
+            Run("AppLogger_ConcurrentFlushSafety", TestAppLoggerConcurrentFlush);
+            Run("SensorSmoother_PowerNaNAndOutOfRangeSanitization", TestSensorSmootherPowerSanitization);
+            Run("Transports_ExplicitSerialRejectsFallback", TestTransportsExplicitSerialRejectsFallback);
 
             Console.WriteLine();
             Console.WriteLine("TOTAL: {0} passed, {1} failed", _passed, _failed);
@@ -730,11 +736,11 @@ namespace LcdFusion.Tests
 
         private static void TestLoopSleepAndPoweredOffFocusPreview()
         {
-            // 1. Multi-preview idle dashboard (next preview due in 900ms) must sleep 50ms, NOT spin at 5ms
+            // 1. Multi-preview idle dashboard (next preview due in 900ms) must sleep full 900ms (no 50ms idle spin)
             int idleSleep = ContentEngine.ComputeLoopSleepMs(
                 streamWaitMs: long.MaxValue, anyFastStream: false,
                 previewActive: true, previewWaitMs: 900, anyFastPreview: false);
-            Assert(idleSleep == 50, "Idle dashboard multi-preview should sleep 50ms, got " + idleSleep);
+            Assert(idleSleep == 900, "Idle dashboard multi-preview should sleep 900ms, got " + idleSleep);
 
             // 2. Dynamic screen streaming 30fps while minimized (no preview) must sleep <= 12ms
             int dynFastSleep = ContentEngine.ComputeLoopSleepMs(
@@ -2487,7 +2493,7 @@ namespace LcdFusion.Tests
                 drv.PanelChanged += () => { panelEvents++; };
 
                 Assert(drv.NativeWidth == 1920 && drv.NativeHeight == 462 && drv.RefreshIntervalMs == 150 &&
-                       drv.Capabilities.PreferredInput == FrameInputFormat.GdiBitmap,
+                       drv.Capabilities.PreferredInput == FrameInputFormat.Bgra32,
                     "Default Thermalright Trofeo driver state mismatch");
 
                 byte[] reply4 = new byte[16];
@@ -2514,6 +2520,282 @@ namespace LcdFusion.Tests
                 Assert(!drv.ApplyHandshakeReplyForTest(new byte[4]) && panelEvents == 3,
                     "Short handshake reply must be ignored");
             }
+        }
+
+        private sealed class TearDetectingSlowDriver : ILcdDriver
+        {
+            private int _tornCount;
+            private int _framesReceived;
+            private byte _lastCompleteValue;
+
+            public int TornCount => System.Threading.Volatile.Read(ref _tornCount);
+            public int FramesReceived => System.Threading.Volatile.Read(ref _framesReceived);
+            public byte LastCompleteValue => _lastCompleteValue;
+
+            public string ScreenKey => "test-tear-screen";
+            public string DisplayName => "TearDetectingSlowDriver";
+            public string ProtocolId => "test-tear";
+            public string ProtocolName => "test-tear";
+            public string SerialNumber => "TEST-TEAR-001";
+            public int Brightness => 100;
+            public int NativeWidth => 64;
+            public int NativeHeight => 64;
+            public bool IsConnected => true;
+            public DriverCapabilities Capabilities => new DriverCapabilities
+            {
+                PreferredInput = FrameInputFormat.Bgra32,
+                StreamIntervalMs = 16
+            };
+
+            public DirectSendResult PushBgra(byte[] bgra, int width, int height, Rectangle? dirtyRect = null)
+            {
+                int len = width * height * 4;
+                byte expected = bgra[0];
+                // Hold the buffer across multiple producer pushes to expose any double-buffer overwrite race.
+                System.Threading.Thread.Sleep(6);
+                for (int i = 0; i < len; i++)
+                {
+                    if (bgra[i] != expected)
+                    {
+                        System.Threading.Interlocked.Increment(ref _tornCount);
+                        break;
+                    }
+                }
+                _lastCompleteValue = expected;
+                System.Threading.Interlocked.Increment(ref _framesReceived);
+                return new DirectSendResult(true, "ok");
+            }
+
+            public DirectSendResult PushBitmap(Bitmap bmp) => new DirectSendResult(true, "ok");
+            public void SetBrightness(int percent) { }
+            public void ScreenOff() { }
+            public void Stop() { }
+            public void Dispose() { }
+        }
+
+        private static void TestAsyncDriverHostNoBgraTearing()
+        {
+            var inner = new TearDetectingSlowDriver();
+            using (var host = new AsyncDriverHost(inner))
+            {
+                const int w = 64, h = 64;
+                byte[] frame = new byte[w * h * 4];
+                for (int f = 1; f <= 45; f++)
+                {
+                    byte val = (byte)f;
+                    Array.Fill(frame, val);
+                    host.PushBgra(frame, w, h);
+                    if ((f % 3) == 0) System.Threading.Thread.Sleep(1);
+                }
+
+                // Wait for worker to drain the latest coalesced frame (45)
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 2000 && inner.LastCompleteValue != 45)
+                    System.Threading.Thread.Sleep(10);
+
+                Assert(inner.FramesReceived > 0, "Worker should have processed at least one frame");
+                Assert(inner.TornCount == 0, "AsyncDriverHost double-buffer tearing detected: " + inner.TornCount);
+                Assert(inner.LastCompleteValue == 45, "Latest coalesced frame (45) was not delivered, got " + inner.LastCompleteValue);
+            }
+        }
+
+        private static void TestSinglePreviewSeqAndMultiDirectSeq()
+        {
+            var engine = new ContentEngine();
+            try
+            {
+                // 1. Single-screen preview: PublishSinglePreviewWriting + TryConsumePreview must never drop alternating frames
+                MethodInfo renderSingle = typeof(ContentEngine).GetMethod("RenderSinglePreview", BindingFlags.Instance | BindingFlags.NonPublic);
+                Assert(renderSingle != null, "RenderSinglePreview method not found");
+
+                long lastSeq = 0;
+                for (int i = 1; i <= 10; i++)
+                {
+                    renderSingle.Invoke(engine, new object[] { ScreenKeys.BoWei });
+                    int cbCalls = 0;
+                    bool consumed = engine.TryConsumePreview(ref lastSeq, (buf, w, h, s) =>
+                    {
+                        cbCalls++;
+                        Assert(buf != null && w > 0 && h > 0, "Invalid single preview dimensions");
+                    });
+                    Assert(consumed && cbCalls == 1, "Single preview frame dropped on iteration " + i + " (lastSeq=" + lastSeq + ")");
+                    Assert(lastSeq == i, "Expected monotonic preview seq " + i + ", got " + lastSeq);
+                }
+
+                // 2. Multi-screen preview: repeated dirty renders must produce monotonically increasing ReadySeq and never stall
+                engine.SetTargets(false, true, false);
+                engine.SetVisiblePreviewKeys(new[] { ScreenKeys.BoWei }, isFocusedMode: true);
+                long multiSeq = 0;
+                for (int i = 1; i <= 5; i++)
+                {
+                    engine.SetVisiblePreviewKeys(new[] { ScreenKeys.BoWei }, isFocusedMode: (i % 2) == 0);
+                    engine.RenderVisiblePreviewsNowForTest();
+                    byte firstR = 0;
+                    bool got = engine.TryConsumePreview(ScreenKeys.BoWei, ref multiSeq, (buf, w, h, s) =>
+                    {
+                        if (buf != null && buf.Length >= 4) firstR = buf[2];
+                    });
+                    Assert(got, "Multi-screen preview frame missing on iteration " + i);
+                    Assert(multiSeq >= i, "Multi-screen preview seq not advancing on iteration " + i);
+                }
+            }
+            finally
+            {
+                engine.Shutdown();
+            }
+        }
+
+        private static void TestProfileServiceBlobFailureAndOrphanCleanup()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "LcdFusionBlobTest_" + Guid.NewGuid().ToString("N"));
+            string mediaDir = Path.Combine(root, "media");
+            string profilesDir = Path.Combine(root, "profiles");
+            string lastPath = Path.Combine(root, "last-session.xml");
+            Directory.CreateDirectory(mediaDir);
+            Directory.CreateDirectory(profilesDir);
+            try
+            {
+                // 1. If File.Move cannot place the target file (e.g. a directory occupies fullPath), SaveMediaBlobInto must NOT return a dangling ref
+                byte[] sample = Encoding.UTF8.GetBytes("test-media-payload-0123456789");
+                string expectedBlob = ProfileService.SaveMediaBlobInto(mediaDir, sample, ".png");
+                Assert(!string.IsNullOrEmpty(expectedBlob) && File.Exists(Path.Combine(mediaDir, expectedBlob)),
+                    "Normal SaveMediaBlobInto should succeed");
+
+                string failDir = Path.Combine(root, "media-fail");
+                Directory.CreateDirectory(failDir);
+                // Occupy the exact target path with a subdirectory so File.Exists(fullPath) is false AND File.Move(tmp, fullPath) throws IOException
+                Directory.CreateDirectory(Path.Combine(failDir, expectedBlob));
+                string failedRef = ProfileService.SaveMediaBlobInto(failDir, sample, ".png");
+                Assert(string.IsNullOrEmpty(failedRef),
+                    "SaveMediaBlobInto must return empty string when File.Move fails and target file does not exist, got '" + failedRef + "'");
+
+                // 2. Orphan cleanup: keep referenced blob and fresh unreferenced blob, delete old unreferenced orphan
+                string liveBlob = expectedBlob;
+                string freshOrphan = Path.Combine(mediaDir, "fresh_orphan.png");
+                string staleOrphan = Path.Combine(mediaDir, "stale_orphan.png");
+                File.WriteAllBytes(freshOrphan, new byte[] { 1, 2, 3 });
+                File.WriteAllBytes(staleOrphan, new byte[] { 4, 5, 6 });
+                File.SetLastWriteTimeUtc(staleOrphan, DateTime.UtcNow.AddHours(-3));
+
+                var profile = new ProfileData
+                {
+                    BoWei = new SceneData { MediaBlobRef = liveBlob }
+                };
+                var xs = new XmlSerializer(typeof(ProfileData));
+                using (var fs = new FileStream(lastPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    xs.Serialize(fs, profile);
+
+                int deleted = ProfileService.CleanupOrphanedMediaBlobsIn(lastPath, profilesDir, mediaDir, TimeSpan.FromHours(1));
+                Assert(deleted == 1, "Expected exactly 1 stale orphan deleted, got " + deleted);
+                Assert(File.Exists(Path.Combine(mediaDir, liveBlob)), "Referenced live blob must not be deleted");
+                Assert(File.Exists(freshOrphan), "Fresh unreferenced blob within grace period must not be deleted");
+                Assert(!File.Exists(staleOrphan), "Stale orphan blob should have been deleted");
+            }
+            finally
+            {
+                try { Directory.Delete(root, true); } catch { }
+            }
+        }
+
+        private static void TestAppLoggerConcurrentFlush()
+        {
+            const int threads = 6;
+            Exception err = null;
+            var barrier = new System.Threading.Barrier(threads);
+            var tasks = new System.Threading.Tasks.Task[threads];
+            for (int t = 0; t < threads; t++)
+            {
+                int id = t;
+                tasks[t] = System.Threading.Tasks.Task.Run(() =>
+                {
+                    try
+                    {
+                        barrier.SignalAndWait(2000);
+                        for (int i = 0; i < 10; i++)
+                        {
+                            AppLogger.Info("TestFlush", "thread=" + id + " iter=" + i);
+                            AppLogger.Flush(1500);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Threading.Interlocked.CompareExchange(ref err, ex, null);
+                    }
+                });
+            }
+            bool completed = System.Threading.Tasks.Task.WaitAll(tasks, 8000);
+            Assert(completed, "Concurrent AppLogger.Flush timed out (possible deadlock/contention)");
+            Assert(err == null, "Concurrent AppLogger.Flush threw: " + (err != null ? err.Message : ""));
+        }
+
+        private static void TestSensorSmootherPowerSanitization()
+        {
+            var smoother = new SensorService.SensorSmoother();
+
+            // First reading with NaN power and no prior valid reading must clear HasCpuPower/HasGpuPower
+            var r0 = new SensorReading
+            {
+                Available = true,
+                HasCpuPower = true,
+                CpuPowerW = double.NaN,
+                HasGpuPower = true,
+                GpuPowerW = double.PositiveInfinity
+            };
+            smoother.Apply(r0, 1000);
+            Assert(!r0.HasCpuPower && r0.CpuPowerW == 0, "Initial NaN CpuPowerW should be cleared");
+            Assert(!r0.HasGpuPower && r0.GpuPowerW == 0, "Initial Infinity GpuPowerW should be cleared");
+
+            // Feed valid baseline power readings
+            var r1 = new SensorReading
+            {
+                Available = true,
+                HasCpuPower = true,
+                CpuPowerW = 75.0,
+                HasGpuPower = true,
+                GpuPowerW = 210.0
+            };
+            smoother.Apply(r1, 2000);
+            Assert(r1.HasCpuPower && Math.Abs(r1.CpuPowerW - 75.0) < 0.01, "Valid CpuPowerW baseline mismatch");
+            Assert(r1.HasGpuPower && Math.Abs(r1.GpuPowerW - 210.0) < 0.01, "Valid GpuPowerW baseline mismatch");
+
+            // Feed NaN / negative / out-of-range power readings; smoother must fall back to last valid EMA
+            var r2 = new SensorReading
+            {
+                Available = true,
+                HasCpuPower = true,
+                CpuPowerW = -15.0,
+                HasGpuPower = true,
+                GpuPowerW = double.NaN
+            };
+            smoother.Apply(r2, 3000);
+            Assert(r2.HasCpuPower && Math.Abs(r2.CpuPowerW - 75.0) < 0.01, "Negative CpuPowerW should fall back to baseline");
+            Assert(r2.HasGpuPower && Math.Abs(r2.GpuPowerW - 210.0) < 0.01, "NaN GpuPowerW should fall back to baseline");
+        }
+
+        private static void TestTransportsExplicitSerialRejectsFallback()
+        {
+            // Explicit non-matching serialNumber must throw IOException rather than silently falling back to another device
+            bool hidThrew = false;
+            try
+            {
+                using (WinHidTransport.Open(0x0416, 0x5302, serialNumber: "NON_EXISTENT_SERIAL_VERIFIER_99999")) { }
+            }
+            catch (IOException)
+            {
+                hidThrew = true;
+            }
+            Assert(hidThrew, "WinHidTransport.Open with unmatched serialNumber must throw IOException");
+
+            bool bulkThrew = false;
+            try
+            {
+                using (UsbBulkTransport.Open(0x87AD, 0x70DB, serialNumber: "NON_EXISTENT_SERIAL_VERIFIER_99999")) { }
+            }
+            catch (IOException)
+            {
+                bulkThrew = true;
+            }
+            Assert(bulkThrew, "UsbBulkTransport.Open with unmatched serialNumber must throw IOException");
         }
     }
 }

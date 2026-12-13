@@ -9,7 +9,7 @@ namespace LcdFusion.Drivers
     /// Clean-room native Windows HID driver for Thermalright Trofeo Vision 6.86" (0416:5302, 480x1280).
     /// Uses 512-byte HID reports with DA DB DC DD magic header and whole JPEG payloads (no Zadig required).
     /// </summary>
-    internal sealed class ThermalrightHidDriver : ILcdDriver
+    internal sealed class ThermalrightHidDriver : ILcdDriver, IRefreshableDriver
     {
         public const ushort VendorId = 0x0416;
         public const ushort ProductId = 0x5302;
@@ -20,8 +20,9 @@ namespace LcdFusion.Drivers
 
         private readonly object _sync = new object();
         private readonly Func<IHidTransport> _transportFactory;
-        private readonly KeepaliveScheduler _keepalive;
+        private readonly byte[] _reportBuf = new byte[ReportSize];
         private IHidTransport _hid;
+        private byte[] _brightnessBuf;
         private byte[] _lastJpeg;
         private int _brightness = 100;
         private bool _probed;
@@ -45,8 +46,7 @@ namespace LcdFusion.Drivers
         {
             ScreenKey = screenKey;
             SerialNumber = serialNumber ?? "";
-            _transportFactory = transportFactory ?? (() => WinHidTransport.Open(VendorId, ProductId, ReportSize));
-            _keepalive = new KeepaliveScheduler("ThermalrightHidKeepalive", 1000, ResendLastFrame);
+            _transportFactory = transportFactory ?? (() => WinHidTransport.Open(VendorId, ProductId, ReportSize, null, SerialNumber));
         }
 
         public string ScreenKey { get; }
@@ -56,8 +56,9 @@ namespace LcdFusion.Drivers
         public int NativeWidth { get { return 480; } }
         public int NativeHeight { get { return 1280; } }
         public DriverCapabilities Capabilities { get { return _caps; } }
-        public bool IsConnected { get { return _hid != null && _hid.IsOpen; } }
+        public bool IsConnected { get { IHidTransport h = _hid; return !_disposed && h != null && h.IsOpen; } }
         public int Brightness { get { return _brightness; } }
+        public int RefreshIntervalMs { get { return 1000; } }
 
         public void SetBrightness(int percent)
         {
@@ -72,8 +73,17 @@ namespace LcdFusion.Drivers
 
             try
             {
-                byte[] adjusted = _brightness < 100 ? PixelEncoders.ApplyBrightness(bgra, _brightness) : bgra;
-                byte[] jpeg = ImageEncoders.EncodeJpeg(adjusted, width, height, MaxJpegBytes, 90);
+                byte[] src = bgra;
+                int br = _brightness;
+                if (br < 100)
+                {
+                    int needed = width * height * 4;
+                    if (_brightnessBuf == null || _brightnessBuf.Length < needed)
+                        _brightnessBuf = new byte[needed];
+                    PixelEncoders.ApplyBrightnessInto(bgra, _brightnessBuf, needed, br);
+                    src = _brightnessBuf;
+                }
+                byte[] jpeg = ImageEncoders.EncodeJpeg(src, width, height, MaxJpegBytes, 90);
                 SendJpeg(jpeg);
                 return new DirectSendResult(true, "Thermalright HID active.");
             }
@@ -94,16 +104,18 @@ namespace LcdFusion.Drivers
                 if (_brightness < 100)
                 {
                     int w = bmp.Width, h = bmp.Height;
-                    byte[] raw = new byte[w * h * 4];
+                    int needed = w * h * 4;
+                    if (_brightnessBuf == null || _brightnessBuf.Length < needed)
+                        _brightnessBuf = new byte[needed];
                     var bd = bmp.LockBits(new Rectangle(0, 0, w, h), System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
                     try
                     {
                         for (int y = 0; y < h; y++)
-                            System.Runtime.InteropServices.Marshal.Copy(IntPtr.Add(bd.Scan0, y * bd.Stride), raw, y * w * 4, w * 4);
+                            System.Runtime.InteropServices.Marshal.Copy(IntPtr.Add(bd.Scan0, y * bd.Stride), _brightnessBuf, y * w * 4, w * 4);
                     }
                     finally { bmp.UnlockBits(bd); }
-                    PixelEncoders.ApplyBrightnessInto(raw, raw, raw.Length, _brightness);
-                    jpeg = ImageEncoders.EncodeJpeg(raw, w, h, MaxJpegBytes, 90);
+                    PixelEncoders.ApplyBrightnessInto(_brightnessBuf, _brightnessBuf, needed, _brightness);
+                    jpeg = ImageEncoders.EncodeJpeg(_brightnessBuf, w, h, MaxJpegBytes, 90);
                 }
                 else
                 {
@@ -165,32 +177,70 @@ namespace LcdFusion.Drivers
             return packets;
         }
 
+        private void WriteJpegReportsLocked(byte[] jpeg, int timeoutMs)
+        {
+            byte[] buf = _reportBuf;
+            Array.Clear(buf, 0, ReportSize);
+            buf[0] = 0xDA;
+            buf[1] = 0xDB;
+            buf[2] = 0xDC;
+            buf[3] = 0xDD;
+            buf[4] = 0x02;
+            buf[8] = (byte)(NativeWidth & 0xFF);
+            buf[9] = (byte)((NativeWidth >> 8) & 0xFF);
+            buf[10] = (byte)(NativeHeight & 0xFF);
+            buf[11] = (byte)((NativeHeight >> 8) & 0xFF);
+            buf[12] = 0x02;
+            buf[16] = (byte)(jpeg.Length & 0xFF);
+            buf[17] = (byte)((jpeg.Length >> 8) & 0xFF);
+            buf[18] = (byte)((jpeg.Length >> 16) & 0xFF);
+            buf[19] = (byte)((jpeg.Length >> 24) & 0xFF);
+
+            int firstCopy = Math.Min(FirstChunkPayload, jpeg.Length);
+            if (firstCopy > 0)
+                Buffer.BlockCopy(jpeg, 0, buf, HeaderSize, firstCopy);
+            _hid.WriteReport(buf, 0, ReportSize, timeoutMs);
+
+            int offset = firstCopy;
+            while (offset < jpeg.Length)
+            {
+                int take = Math.Min(ReportSize, jpeg.Length - offset);
+                Buffer.BlockCopy(jpeg, offset, buf, 0, take);
+                if (take < ReportSize)
+                    Array.Clear(buf, take, ReportSize - take);
+                _hid.WriteReport(buf, 0, ReportSize, timeoutMs);
+                offset += take;
+            }
+        }
+
         private void SendJpeg(byte[] jpeg)
         {
             lock (_sync)
             {
                 EnsureOpen();
-                List<byte[]> packets = BuildFramePackets(jpeg, NativeWidth, NativeHeight);
-                for (int i = 0; i < packets.Count; i++)
-                    _hid.WriteReport(packets[i], 0, packets[i].Length, 2000);
+                WriteJpegReportsLocked(jpeg, 2000);
                 _lastJpeg = jpeg;
-                _keepalive.Touch();
-                _keepalive.Start();
             }
         }
 
-        private void ResendLastFrame()
+        public DirectSendResult RefreshCurrentFrame()
         {
+            if (_disposed) return new DirectSendResult(false, "Driver disposed.");
             lock (_sync)
             {
-                if (_disposed || _hid == null || !_hid.IsOpen || _lastJpeg == null) return;
+                if (_disposed || _lastJpeg == null)
+                    return new DirectSendResult(true, "Thermalright HID idle.");
                 try
                 {
-                    List<byte[]> packets = BuildFramePackets(_lastJpeg, NativeWidth, NativeHeight);
-                    for (int i = 0; i < packets.Count; i++)
-                        _hid.WriteReport(packets[i], 0, packets[i].Length, 1000);
+                    EnsureOpen();
+                    WriteJpegReportsLocked(_lastJpeg, 1000);
+                    return new DirectSendResult(true, "Thermalright HID active.");
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    ResetTransport();
+                    return new DirectSendResult(false, ex.Message);
+                }
             }
         }
 
@@ -220,15 +270,17 @@ namespace LcdFusion.Drivers
 
         public void Stop()
         {
-            _keepalive.Stop();
-            lock (_sync) { ResetTransport(); }
+            lock (_sync)
+            {
+                _lastJpeg = null;
+                ResetTransport();
+            }
         }
 
         public void Dispose()
         {
             _disposed = true;
             Stop();
-            _keepalive.Dispose();
         }
     }
 

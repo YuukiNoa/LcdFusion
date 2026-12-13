@@ -338,6 +338,23 @@ namespace LcdFusion.Drivers.Usb
         {
             _disposed = true;
             Stop();
+            GC.SuppressFinalize(this);
+        }
+
+        ~UsbBoWeiWinUsbDriver()
+        {
+            IntPtr winUsb = _hWinUsb;
+            _hWinUsb = IntPtr.Zero;
+            if (winUsb != IntPtr.Zero)
+            {
+                try { WinUsb_Free(winUsb); } catch { }
+            }
+            IntPtr file = _hFile;
+            _hFile = new IntPtr(-1);
+            if (file != IntPtr.Zero && file != new IntPtr(-1))
+            {
+                try { CloseHandle(file); } catch { }
+            }
         }
 
         private void EnsureSessionLocked(out bool panelChanged)

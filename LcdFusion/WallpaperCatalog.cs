@@ -190,7 +190,7 @@ namespace LcdFusion
 
             lock (DiscoveryCacheLock)
             {
-                if (_cachedAutoAssetsDir != null && (_cachedAutoAssetsDir.Length == 0 || Directory.Exists(_cachedAutoAssetsDir)))
+                if (!string.IsNullOrEmpty(_cachedAutoAssetsDir) && Directory.Exists(_cachedAutoAssetsDir))
                     return _cachedAutoAssetsDir;
             }
 

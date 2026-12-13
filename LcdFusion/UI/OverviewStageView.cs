@@ -148,7 +148,8 @@ namespace LcdFusion.UI
             {
                 _lastStageW = ActualWidth;
                 _lastStageH = ActualHeight;
-                if (e.WidthChanged || (e.HeightChanged && IsSingleRowMode()))
+                if ((e.WidthChanged || (e.HeightChanged && IsSingleRowMode())) &&
+                    (Math.Abs(_lastStageW - _lastMeasuredW) > 0.5 || Math.Abs(_lastStageH - _lastMeasuredH) > 0.5))
                 {
                     ApplyCardLayoutMetrics(_lastStageW, _lastStageH);
                 }

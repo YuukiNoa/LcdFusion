@@ -33,15 +33,50 @@ namespace LcdFusion.Drivers.Common
             }
         }
 
+        private readonly struct DesCacheKey : IEquatable<DesCacheKey>
+        {
+            public readonly CipherMode Mode;
+            public readonly ulong Key;
+            public readonly ulong Iv;
+
+            public DesCacheKey(CipherMode mode, ulong key, ulong iv)
+            {
+                Mode = mode;
+                Key = key;
+                Iv = iv;
+            }
+
+            public bool Equals(DesCacheKey other)
+            {
+                return Mode == other.Mode && Key == other.Key && Iv == other.Iv;
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is DesCacheKey other && Equals(other);
+            }
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int h = (int)Mode;
+                    h = (h * 397) ^ Key.GetHashCode();
+                    h = (h * 397) ^ Iv.GetHashCode();
+                    return h;
+                }
+            }
+        }
+
         [ThreadStatic]
-        private static Dictionary<string, CachedDes> _cache;
+        private static Dictionary<DesCacheKey, CachedDes> _cache;
 
         private static CachedDes GetOrCreate(CipherMode mode, byte[] key, byte[] iv)
         {
-            var map = _cache ?? (_cache = new Dictionary<string, CachedDes>(4, StringComparer.Ordinal));
+            var map = _cache ?? (_cache = new Dictionary<DesCacheKey, CachedDes>(4));
             ulong k = BitConverter.ToUInt64(key, 0);
             ulong v = iv != null ? BitConverter.ToUInt64(iv, 0) : 0UL;
-            string cacheKey = ((int)mode).ToString() + ":" + k.ToString("X16") + ":" + v.ToString("X16");
+            var cacheKey = new DesCacheKey(mode, k, v);
             CachedDes entry;
             if (!map.TryGetValue(cacheKey, out entry))
             {

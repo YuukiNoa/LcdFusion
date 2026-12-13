@@ -231,12 +231,22 @@ namespace LcdFusion
                         _hasCpuPower = true;
                         r.CpuPowerW = _cpuPowerEma;
                     }
+                    else if (r.HasCpuPower)
+                    {
+                        if (_hasCpuPower) r.CpuPowerW = _cpuPowerEma;
+                        else { r.HasCpuPower = false; r.CpuPowerW = 0; }
+                    }
 
                     if (r.HasGpuPower && IsFinite(r.GpuPowerW) && r.GpuPowerW >= 0 && r.GpuPowerW <= 1500)
                     {
                         _gpuPowerEma = _hasGpuPower ? _gpuPowerEma + GeneralAlpha * (r.GpuPowerW - _gpuPowerEma) : r.GpuPowerW;
                         _hasGpuPower = true;
                         r.GpuPowerW = _gpuPowerEma;
+                    }
+                    else if (r.HasGpuPower)
+                    {
+                        if (_hasGpuPower) r.GpuPowerW = _gpuPowerEma;
+                        else { r.HasGpuPower = false; r.GpuPowerW = 0; }
                     }
                 }
             }
@@ -268,11 +278,51 @@ namespace LcdFusion
 
         // ---- LibreHardwareMonitorLib (bundled) --------------------------------------
 
+        private sealed class CachedCpuSensors
+        {
+            public int SourceSensorCount;
+            public string CpuName = "";
+            public ISensor[] TempSensors = Array.Empty<ISensor>();   // Ordered descending by priority score
+            public ISensor LoadTotalSensor;
+            public ISensor[][] CoreLoadGroups = Array.Empty<ISensor[]>(); // Ordered by core index
+            public ISensor[] ClockSensors = Array.Empty<ISensor>();
+            public ISensor[] PowerSensors = Array.Empty<ISensor>();  // Ordered descending by ScoreCpuPowerName
+        }
+
+        private sealed class CachedGpuSensors
+        {
+            public int SourceSensorCount;
+            public string GpuName = "";
+            public ISensor TempCoreSensor;
+            public ISensor[] TempFallbackSensors = Array.Empty<ISensor>();
+            public ISensor HotSpotSensor;
+            public ISensor LoadCoreSensor;
+            public ISensor ClockCoreSensor;
+            public ISensor ClockMemSensor;
+            public ISensor[] PowerPrimarySensors = Array.Empty<ISensor>();
+            public ISensor[] PowerFallbackSensors = Array.Empty<ISensor>();
+            public ISensor[] FanRpmSensors = Array.Empty<ISensor>();
+            public ISensor[] FanPctSensors = Array.Empty<ISensor>();
+            public ISensor VramUsedSensor;
+            public ISensor VramTotalSensor;
+        }
+
+        private sealed class CachedMemorySensors
+        {
+            public int SourceSensorCount;
+            public ISensor LoadSensor;
+            public ISensor UsedSensor;
+            public ISensor AvailSensor;
+        }
+
         private static readonly object LhmLock = new object();
         private static Computer _computer;
         private static IHardware _cachedCpu;
         private static IHardware _cachedGpu;
         private static IHardware _cachedMemory;
+        private static CachedCpuSensors _cpuSensors;
+        private static CachedGpuSensors _gpuSensors;
+        private static CachedMemorySensors _memorySensors;
         private static long _lhmBackoffUntilMs;
         private static int _lhmConsecutiveErrors;
 
@@ -281,6 +331,9 @@ namespace LcdFusion
             _cachedCpu = null;
             _cachedGpu = null;
             _cachedMemory = null;
+            _cpuSensors = null;
+            _gpuSensors = null;
+            _memorySensors = null;
             if (_computer != null)
             {
                 try { _computer.Close(); } catch { }
@@ -410,6 +463,23 @@ namespace LcdFusion
 
             // Pick the physical GenericMemory node (exposing Load "Memory") rather than Virtual Memory or DIMM SPD nodes.
             _cachedMemory = PickPhysicalMemory(memories);
+
+            // Prime sensor lists once and cache resolved ISensor references to eliminate per-tick string/dictionary churn.
+            if (_cachedCpu != null)
+            {
+                try { UpdateHardwareTree(_cachedCpu); } catch { }
+                _cpuSensors = BuildCpuSensors(_cachedCpu);
+            }
+            if (_cachedGpu != null)
+            {
+                if (gpus.Count == 1) { try { UpdateHardwareTree(_cachedGpu); } catch { } }
+                _gpuSensors = BuildGpuSensors(_cachedGpu);
+            }
+            if (_cachedMemory != null)
+            {
+                if (memories.Count == 1) { try { UpdateHardwareTree(_cachedMemory); } catch { } }
+                _memorySensors = BuildMemorySensors(_cachedMemory);
+            }
         }
 
         private static IHardware PickPhysicalMemory(List<IHardware> memories)
@@ -450,69 +520,240 @@ namespace LcdFusion
             return 0;
         }
 
-        private static void ReadCpu(IHardware cpu, SensorReading r)
+        private static CachedCpuSensors BuildCpuSensors(IHardware cpu)
         {
-            r.CpuName = cpu.Name ?? "";
-            Dictionary<int, double> coreSum = new Dictionary<int, double>();
-            Dictionary<int, int> coreCnt = new Dictionary<int, int>();
-            double bestTemp = double.NaN; int bestTempScore = int.MinValue;
-            double maxClock = double.NaN;
-            double bestPower = double.NaN; int bestPowerScore = 0;
-            foreach (ISensor s in cpu.Sensors)
+            ISensor[] all = cpu.Sensors ?? Array.Empty<ISensor>();
+            var cache = new CachedCpuSensors
             {
-                if (s.Value == null) continue;
-                double v = (double)s.Value.Value;
-                if (!IsFinite(v)) continue;
+                SourceSensorCount = all.Length,
+                CpuName = cpu.Name ?? ""
+            };
+
+            var temps = new List<KeyValuePair<int, ISensor>>();
+            var coreMap = new Dictionary<int, List<ISensor>>();
+            var clocks = new List<ISensor>();
+            var powers = new List<KeyValuePair<int, ISensor>>();
+
+            for (int i = 0; i < all.Length; i++)
+            {
+                ISensor s = all[i];
                 string low = (s.Name ?? "").ToLowerInvariant();
                 switch (s.SensorType)
                 {
                     case SensorType.Temperature:
-                        if (!IsValidTemp(v)) break;
                         if (low.Contains("distance") || low.Contains("tjmax")) break;
                         int sc = (low.Contains("tctl") || low.Contains("tdie")) ? (low.Contains("ccd") ? 3 : 4)
                             : (low.Contains("package") ? 3
                             : (low.Contains("core average") ? 2
                             : (low.Contains("ccd") ? 0 : 1)));
-                        if (sc > bestTempScore) { bestTempScore = sc; bestTemp = v; }
+                        temps.Add(new KeyValuePair<int, ISensor>(sc, s));
                         break;
                     case SensorType.Load:
-                        if (low == "cpu total") { r.HasCpuLoad = true; r.CpuLoad = v; }
+                        if (low == "cpu total")
+                        {
+                            cache.LoadTotalSensor = s;
+                        }
                         else
                         {
                             int idx = CoreIndex(s.Name);
                             if (idx >= 0)
                             {
-                                double prev;
-                                coreSum[idx] = coreSum.TryGetValue(idx, out prev) ? prev + v : v;
-                                int cnt;
-                                coreCnt[idx] = coreCnt.TryGetValue(idx, out cnt) ? cnt + 1 : 1;
+                                List<ISensor> list;
+                                if (!coreMap.TryGetValue(idx, out list))
+                                {
+                                    list = new List<ISensor>(2);
+                                    coreMap[idx] = list;
+                                }
+                                list.Add(s);
                             }
                         }
                         break;
                     case SensorType.Clock:
-                        if ((low.Contains("core") || low.Contains("ccd") || low.Contains("effective")) && !low.Contains("bus") && v > 0)
-                            if (double.IsNaN(maxClock) || v > maxClock) maxClock = v;
+                        if ((low.Contains("core") || low.Contains("ccd") || low.Contains("effective")) && !low.Contains("bus"))
+                            clocks.Add(s);
                         break;
                     case SensorType.Power:
                         int psc = ScoreCpuPowerName(low);
-                        if (psc > bestPowerScore) { bestPowerScore = psc; bestPower = v; }
+                        if (psc > 0)
+                            powers.Add(new KeyValuePair<int, ISensor>(psc, s));
                         break;
                 }
             }
-            if (!double.IsNaN(bestTemp)) { r.HasCpuTemp = true; r.CpuTempC = bestTemp; }
-            if (!double.IsNaN(maxClock)) { r.HasCpuClock = true; r.CpuClockMhz = maxClock; }
-            if (!double.IsNaN(bestPower)) { r.HasCpuPower = true; r.CpuPowerW = bestPower; }
-            if (coreSum.Count > 0)
+
+            temps.Sort((a, b) => b.Key.CompareTo(a.Key));
+            cache.TempSensors = new ISensor[temps.Count];
+            for (int i = 0; i < temps.Count; i++) cache.TempSensors[i] = temps[i].Value;
+
+            powers.Sort((a, b) => b.Key.CompareTo(a.Key));
+            cache.PowerSensors = new ISensor[powers.Count];
+            for (int i = 0; i < powers.Count; i++) cache.PowerSensors[i] = powers[i].Value;
+
+            cache.ClockSensors = clocks.ToArray();
+
+            if (coreMap.Count > 0)
             {
-                List<int> keys = new List<int>(coreSum.Keys);
+                var keys = new List<int>(coreMap.Keys);
                 keys.Sort();
-                double[] arr = new double[keys.Count];
+                var groups = new ISensor[keys.Count][];
                 for (int i = 0; i < keys.Count; i++)
+                    groups[i] = coreMap[keys[i]].ToArray();
+                cache.CoreLoadGroups = groups;
+            }
+
+            return cache;
+        }
+
+        private static CachedGpuSensors BuildGpuSensors(IHardware gpu)
+        {
+            ISensor[] all = gpu.Sensors ?? Array.Empty<ISensor>();
+            var cache = new CachedGpuSensors
+            {
+                SourceSensorCount = all.Length,
+                GpuName = gpu.Name ?? ""
+            };
+
+            var tempFallbacks = new List<ISensor>();
+            var powerPrimary = new List<ISensor>();
+            var powerFallback = new List<ISensor>();
+            var fanRpm = new List<ISensor>();
+            var fanPct = new List<ISensor>();
+
+            for (int i = 0; i < all.Length; i++)
+            {
+                ISensor s = all[i];
+                string low = (s.Name ?? "").ToLowerInvariant();
+                switch (s.SensorType)
                 {
-                    int k = keys[i];
-                    arr[i] = coreSum[k] / coreCnt[k];
+                    case SensorType.Temperature:
+                        if (low == "gpu core") cache.TempCoreSensor = s;
+                        else if (low.Contains("hot spot") || low.Contains("hotspot")) cache.HotSpotSensor = s;
+                        else tempFallbacks.Add(s);
+                        break;
+                    case SensorType.Load:
+                        if (low == "gpu core") cache.LoadCoreSensor = s;
+                        break;
+                    case SensorType.Clock:
+                        if (low == "gpu core") cache.ClockCoreSensor = s;
+                        else if (low.Contains("memory")) cache.ClockMemSensor = s;
+                        break;
+                    case SensorType.Power:
+                        if (low.Contains("package") || low.Contains("ppt") || low == "gpu power") powerPrimary.Add(s);
+                        else if (low.Contains("gpu")) powerFallback.Add(s);
+                        break;
+                    case SensorType.Fan:
+                        if (low.Contains("fan")) fanRpm.Add(s);
+                        break;
+                    case SensorType.Control:
+                        if (low.Contains("fan")) fanPct.Add(s);
+                        break;
+                    case SensorType.SmallData:
+                        if (low == "gpu memory used") cache.VramUsedSensor = s;
+                        else if (low == "gpu memory total") cache.VramTotalSensor = s;
+                        break;
                 }
-                r.CpuCoreLoads = arr;
+            }
+
+            cache.TempFallbackSensors = tempFallbacks.ToArray();
+            cache.PowerPrimarySensors = powerPrimary.ToArray();
+            cache.PowerFallbackSensors = powerFallback.ToArray();
+            cache.FanRpmSensors = fanRpm.ToArray();
+            cache.FanPctSensors = fanPct.ToArray();
+            return cache;
+        }
+
+        private static CachedMemorySensors BuildMemorySensors(IHardware mem)
+        {
+            ISensor[] all = mem.Sensors ?? Array.Empty<ISensor>();
+            var cache = new CachedMemorySensors { SourceSensorCount = all.Length };
+            for (int i = 0; i < all.Length; i++)
+            {
+                ISensor s = all[i];
+                string low = (s.Name ?? "").ToLowerInvariant();
+                if (s.SensorType == SensorType.Load && low == "memory") cache.LoadSensor = s;
+                else if (s.SensorType == SensorType.Data && low == "memory used") cache.UsedSensor = s;
+                else if (s.SensorType == SensorType.Data && low == "memory available") cache.AvailSensor = s;
+            }
+            return cache;
+        }
+
+        private static void ReadCpu(IHardware cpu, SensorReading r)
+        {
+            ISensor[] current = cpu.Sensors;
+            int count = current != null ? current.Length : 0;
+            if (_cpuSensors == null || _cpuSensors.SourceSensorCount != count)
+                _cpuSensors = BuildCpuSensors(cpu);
+
+            CachedCpuSensors c = _cpuSensors;
+            r.CpuName = c.CpuName;
+
+            for (int i = 0; i < c.TempSensors.Length; i++)
+            {
+                float? raw = c.TempSensors[i].Value;
+                if (raw.HasValue && IsValidTemp(raw.Value))
+                {
+                    r.HasCpuTemp = true;
+                    r.CpuTempC = raw.Value;
+                    break;
+                }
+            }
+
+            if (c.LoadTotalSensor != null)
+            {
+                float? raw = c.LoadTotalSensor.Value;
+                if (raw.HasValue && IsFinite(raw.Value))
+                {
+                    r.HasCpuLoad = true;
+                    r.CpuLoad = raw.Value;
+                }
+            }
+
+            double maxClock = double.NaN;
+            for (int i = 0; i < c.ClockSensors.Length; i++)
+            {
+                float? raw = c.ClockSensors[i].Value;
+                if (raw.HasValue && IsFinite(raw.Value) && raw.Value > 0)
+                {
+                    if (double.IsNaN(maxClock) || raw.Value > maxClock) maxClock = raw.Value;
+                }
+            }
+            if (!double.IsNaN(maxClock)) { r.HasCpuClock = true; r.CpuClockMhz = maxClock; }
+
+            for (int i = 0; i < c.PowerSensors.Length; i++)
+            {
+                float? raw = c.PowerSensors[i].Value;
+                if (raw.HasValue && IsFinite(raw.Value))
+                {
+                    r.HasCpuPower = true;
+                    r.CpuPowerW = raw.Value;
+                    break;
+                }
+            }
+
+            if (c.CoreLoadGroups.Length > 0)
+            {
+                double[] arr = new double[c.CoreLoadGroups.Length];
+                bool anyCore = false;
+                for (int i = 0; i < c.CoreLoadGroups.Length; i++)
+                {
+                    ISensor[] grp = c.CoreLoadGroups[i];
+                    double sum = 0;
+                    int cnt = 0;
+                    for (int j = 0; j < grp.Length; j++)
+                    {
+                        float? raw = grp[j].Value;
+                        if (raw.HasValue && IsFinite(raw.Value))
+                        {
+                            sum += raw.Value;
+                            cnt++;
+                        }
+                    }
+                    if (cnt > 0)
+                    {
+                        arr[i] = sum / cnt;
+                        anyCore = true;
+                    }
+                }
+                if (anyCore) r.CpuCoreLoads = arr;
             }
         }
 
@@ -536,66 +777,124 @@ namespace LcdFusion
 
         private static void ReadGpu(IHardware gpu, SensorReading r)
         {
-            r.GpuName = gpu.Name ?? "";
-            double tempCore = double.NaN, tempAny = double.NaN, power = double.NaN, vramUsed = double.NaN, vramTotal = double.NaN;
-            foreach (ISensor s in gpu.Sensors)
+            ISensor[] current = gpu.Sensors;
+            int count = current != null ? current.Length : 0;
+            if (_gpuSensors == null || _gpuSensors.SourceSensorCount != count)
+                _gpuSensors = BuildGpuSensors(gpu);
+
+            CachedGpuSensors g = _gpuSensors;
+            r.GpuName = g.GpuName;
+
+            double temp = double.NaN;
+            if (g.TempCoreSensor != null && g.TempCoreSensor.Value.HasValue && IsValidTemp(g.TempCoreSensor.Value.Value))
             {
-                if (s.Value == null) continue;
-                double v = (double)s.Value.Value;
-                if (!IsFinite(v)) continue;
-                string low = (s.Name ?? "").ToLowerInvariant();
-                switch (s.SensorType)
+                temp = g.TempCoreSensor.Value.Value;
+            }
+            else
+            {
+                for (int i = 0; i < g.TempFallbackSensors.Length; i++)
                 {
-                    case SensorType.Temperature:
-                        if (!IsValidTemp(v)) break;
-                        if (low == "gpu core") tempCore = v;
-                        else if (low.Contains("hot spot") || low.Contains("hotspot")) { r.HasGpuHotSpot = true; r.GpuHotSpotC = v; }
-                        else if (double.IsNaN(tempAny)) tempAny = v;
-                        break;
-                    case SensorType.Load:
-                        if (low == "gpu core") { r.HasGpuLoad = true; r.GpuLoad = v; }
-                        break;
-                    case SensorType.Clock:
-                        if (low == "gpu core") { r.HasGpuClock = true; r.GpuClockMhz = v; }
-                        else if (low.Contains("memory")) { r.HasGpuMemClock = true; r.GpuMemClockMhz = v; }
-                        break;
-                    case SensorType.Power:
-                        if (low.Contains("package") || low.Contains("ppt") || low == "gpu power") { if (double.IsNaN(power) || v > power) power = v; }
-                        else if (double.IsNaN(power) && low.Contains("gpu")) power = v;
-                        break;
-                    case SensorType.Fan:
-                        if (low.Contains("fan") && (!r.HasGpuFan || v > r.GpuFanRpm)) { r.HasGpuFan = true; r.GpuFanRpm = v; }
-                        break;
-                    case SensorType.Control:
-                        if (low.Contains("fan") && (!r.HasGpuFanPct || v > r.GpuFanPct)) { r.HasGpuFanPct = true; r.GpuFanPct = v; }
-                        break;
-                    case SensorType.SmallData:
-                        if (low == "gpu memory used") vramUsed = v;
-                        else if (low == "gpu memory total") vramTotal = v;
-                        break;
+                    float? raw = g.TempFallbackSensors[i].Value;
+                    if (raw.HasValue && IsValidTemp(raw.Value)) { temp = raw.Value; break; }
                 }
             }
-            double t = !double.IsNaN(tempCore) ? tempCore : tempAny;
-            if (!double.IsNaN(t)) { r.HasGpuTemp = true; r.GpuTempC = t; }
+            if (!double.IsNaN(temp)) { r.HasGpuTemp = true; r.GpuTempC = temp; }
+
+            if (g.HotSpotSensor != null && g.HotSpotSensor.Value.HasValue && IsValidTemp(g.HotSpotSensor.Value.Value))
+            {
+                r.HasGpuHotSpot = true;
+                r.GpuHotSpotC = g.HotSpotSensor.Value.Value;
+            }
+
+            if (g.LoadCoreSensor != null && g.LoadCoreSensor.Value.HasValue && IsFinite(g.LoadCoreSensor.Value.Value))
+            {
+                r.HasGpuLoad = true;
+                r.GpuLoad = g.LoadCoreSensor.Value.Value;
+            }
+
+            if (g.ClockCoreSensor != null && g.ClockCoreSensor.Value.HasValue && IsFinite(g.ClockCoreSensor.Value.Value))
+            {
+                r.HasGpuClock = true;
+                r.GpuClockMhz = g.ClockCoreSensor.Value.Value;
+            }
+
+            if (g.ClockMemSensor != null && g.ClockMemSensor.Value.HasValue && IsFinite(g.ClockMemSensor.Value.Value))
+            {
+                r.HasGpuMemClock = true;
+                r.GpuMemClockMhz = g.ClockMemSensor.Value.Value;
+            }
+
+            double power = double.NaN;
+            for (int i = 0; i < g.PowerPrimarySensors.Length; i++)
+            {
+                float? raw = g.PowerPrimarySensors[i].Value;
+                if (raw.HasValue && IsFinite(raw.Value) && (double.IsNaN(power) || raw.Value > power))
+                    power = raw.Value;
+            }
+            if (double.IsNaN(power))
+            {
+                for (int i = 0; i < g.PowerFallbackSensors.Length; i++)
+                {
+                    float? raw = g.PowerFallbackSensors[i].Value;
+                    if (raw.HasValue && IsFinite(raw.Value)) { power = raw.Value; break; }
+                }
+            }
             if (!double.IsNaN(power)) { r.HasGpuPower = true; r.GpuPowerW = power; }
-            if (!double.IsNaN(vramUsed) && !double.IsNaN(vramTotal) && vramTotal > 0)
-            { r.HasGpuVram = true; r.GpuVramUsedMb = vramUsed; r.GpuVramTotalMb = vramTotal; }
+
+            for (int i = 0; i < g.FanRpmSensors.Length; i++)
+            {
+                float? raw = g.FanRpmSensors[i].Value;
+                if (raw.HasValue && IsFinite(raw.Value) && (!r.HasGpuFan || raw.Value > r.GpuFanRpm))
+                {
+                    r.HasGpuFan = true;
+                    r.GpuFanRpm = raw.Value;
+                }
+            }
+
+            for (int i = 0; i < g.FanPctSensors.Length; i++)
+            {
+                float? raw = g.FanPctSensors[i].Value;
+                if (raw.HasValue && IsFinite(raw.Value) && (!r.HasGpuFanPct || raw.Value > r.GpuFanPct))
+                {
+                    r.HasGpuFanPct = true;
+                    r.GpuFanPct = raw.Value;
+                }
+            }
+
+            if (g.VramUsedSensor != null && g.VramTotalSensor != null &&
+                g.VramUsedSensor.Value.HasValue && g.VramTotalSensor.Value.HasValue)
+            {
+                double vramUsed = g.VramUsedSensor.Value.Value;
+                double vramTotal = g.VramTotalSensor.Value.Value;
+                if (IsFinite(vramUsed) && IsFinite(vramTotal) && vramTotal > 0)
+                {
+                    r.HasGpuVram = true;
+                    r.GpuVramUsedMb = vramUsed;
+                    r.GpuVramTotalMb = vramTotal;
+                }
+            }
         }
 
         private static void ReadMemory(IHardware mem, SensorReading r)
         {
-            double used = double.NaN, avail = double.NaN;
-            foreach (ISensor s in mem.Sensors)
+            ISensor[] current = mem.Sensors;
+            int count = current != null ? current.Length : 0;
+            if (_memorySensors == null || _memorySensors.SourceSensorCount != count)
+                _memorySensors = BuildMemorySensors(mem);
+
+            CachedMemorySensors m = _memorySensors;
+            if (m.LoadSensor != null && m.LoadSensor.Value.HasValue && IsFinite(m.LoadSensor.Value.Value))
             {
-                if (s.Value == null) continue;
-                double v = (double)s.Value.Value;
-                if (!IsFinite(v)) continue;
-                string low = (s.Name ?? "").ToLowerInvariant();
-                if (s.SensorType == SensorType.Load && low == "memory") { r.HasRamLoad = true; r.RamLoad = v; }
-                else if (s.SensorType == SensorType.Data && low == "memory used") used = v;
-                else if (s.SensorType == SensorType.Data && low == "memory available") avail = v;
+                r.HasRamLoad = true;
+                r.RamLoad = m.LoadSensor.Value.Value;
             }
-            if (!double.IsNaN(used)) { r.RamUsedGb = used; if (!double.IsNaN(avail)) r.RamTotalGb = used + avail; }
+            if (m.UsedSensor != null && m.UsedSensor.Value.HasValue && IsFinite(m.UsedSensor.Value.Value))
+            {
+                double used = m.UsedSensor.Value.Value;
+                r.RamUsedGb = used;
+                if (m.AvailSensor != null && m.AvailSensor.Value.HasValue && IsFinite(m.AvailSensor.Value.Value))
+                    r.RamTotalGb = used + m.AvailSensor.Value.Value;
+            }
         }
 
         private static int CoreIndex(string name)
@@ -655,19 +954,22 @@ namespace LcdFusion
                     if (basePos + readingSize > view.Capacity) break;
 
                     uint type = view.ReadUInt32(basePos + ReadType);
-                    view.ReadArray(basePos + ReadLabelUser, labelBuffer, 0, 128);
-                    string label = AsciiZ(labelBuffer);
+                    if (type != 1 && type != 7) continue;
+
                     double value = view.ReadDouble(basePos + ReadValue);
                     if (!IsFinite(value)) continue;
+                    if (type == 1 && !IsValidTemp(value)) continue;
+
+                    view.ReadArray(basePos + ReadLabelUser, labelBuffer, 0, 128);
+                    string label = AsciiZ(labelBuffer);
                     string lower = label.ToLowerInvariant();
 
                     if (type == 1)
                     {
-                        if (!IsValidTemp(value)) continue;
                         if (IsCpu(lower) && PreferTempLower(lower, cpuTemp)) cpuTemp = value;
                         else if (IsGpu(lower) && PreferTempLower(lower, gpuTemp)) gpuTemp = value;
                     }
-                    else if (type == 7)
+                    else
                     {
                         if (IsCpuLoad(lower) && double.IsNaN(cpuLoad)) cpuLoad = value;
                         else if (IsGpu(lower) && (lower.Contains("core") || lower.Contains("d3d") || double.IsNaN(gpuLoad))) gpuLoad = value;

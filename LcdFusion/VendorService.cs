@@ -32,19 +32,16 @@ namespace LcdFusion
 
         private static void RefreshSnapshotIfNeeded(bool forceRefresh)
         {
-            long now = CacheClock.ElapsedMilliseconds;
             lock (CacheSync)
             {
+                long now = CacheClock.ElapsedMilliseconds;
                 if (!forceRefresh && now - _lastScanMs < CacheTtlMs)
                     return;
-            }
 
-            bool myth = false;
-            bool trcc = false;
-            ScanConflictingProcesses(out myth, out trcc);
+                bool myth = false;
+                bool trcc = false;
+                ScanConflictingProcesses(out myth, out trcc);
 
-            lock (CacheSync)
-            {
                 _mythRunning = myth;
                 _trccRunning = trcc;
                 _lastScanMs = CacheClock.ElapsedMilliseconds;
@@ -131,10 +128,10 @@ namespace LcdFusion
         {
             try
             {
-                if (!File.Exists(path)) return "non installato";
-                return FileVersionInfo.GetVersionInfo(path).FileVersion ?? "installato";
+                if (!File.Exists(path)) return "not installed";
+                return FileVersionInfo.GetVersionInfo(path).FileVersion ?? "installed";
             }
-            catch { return "installato"; }
+            catch { return "installed"; }
         }
 
         private static bool Launch(string path)

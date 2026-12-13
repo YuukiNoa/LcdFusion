@@ -43,7 +43,7 @@ namespace LcdFusion.Drivers.Usb
             IsExperimental = false,
             DefaultFps = 20,
             StreamIntervalMs = 50,
-            PreferredInput = FrameInputFormat.GdiBitmap
+            PreferredInput = FrameInputFormat.Bgra32
         };
 
         // Instance state (guarded by _stateLock)
@@ -57,6 +57,7 @@ namespace LcdFusion.Drivers.Usb
         private UsbEndpointWriter _writer;
         private UsbEndpointReader _reader;
         private byte[] _cachedPackets;
+        private int _cachedPacketLen;
 
         public event Action PanelChanged;
 
@@ -105,8 +106,7 @@ namespace LcdFusion.Drivers.Usb
             try
             {
                 byte[] jpeg = ImageEncoders.EncodeJpeg(bmp, maxBytes: 0, startQuality: JpegQuality);
-                byte[] packets = Packetize(jpeg);
-                return SendPackets(packets, bmp.Width, bmp.Height);
+                return SendJpeg(jpeg, bmp.Width, bmp.Height);
             }
             catch (Exception ex)
             {
@@ -129,8 +129,7 @@ namespace LcdFusion.Drivers.Usb
             try
             {
                 byte[] jpeg = ImageEncoders.EncodeJpeg(bgra, width, height, maxBytes: 0, startQuality: JpegQuality);
-                byte[] packets = Packetize(jpeg);
-                return SendPackets(packets, width, height);
+                return SendJpeg(jpeg, width, height);
             }
             catch (Exception ex)
             {
@@ -158,7 +157,7 @@ namespace LcdFusion.Drivers.Usb
             {
                 if (_disposed)
                     return Fail("Driver disposed.");
-                if (_cachedPackets == null)
+                if (_cachedPackets == null || _cachedPacketLen <= 0)
                     return new DirectSendResult(true, Loc.T("st.active"));
 
                 try
@@ -166,12 +165,12 @@ namespace LcdFusion.Drivers.Usb
                     EnsureSessionLocked(out panelChanged);
                     if (panelChanged)
                     {
-                        _cachedPackets = null;
+                        _cachedPacketLen = 0;
                         result = new DirectSendResult(true, Loc.T("st.active"));
                     }
                     else
                     {
-                        WritePacketsAndReadAckLocked(_cachedPackets);
+                        WritePacketsAndReadAckLocked(_cachedPackets, _cachedPacketLen);
                         result = new DirectSendResult(true, Loc.T("st.active"));
                     }
                 }
@@ -209,28 +208,46 @@ namespace LcdFusion.Drivers.Usb
             if (jpeg == null)
                 throw new ArgumentNullException(nameof(jpeg));
 
+            byte[] buf = null;
+            int totalBytes = PacketizeInto(jpeg, ref buf);
+            if (buf.Length == totalBytes) return buf;
+            byte[] exact = new byte[totalBytes];
+            Buffer.BlockCopy(buf, 0, exact, 0, totalBytes);
+            return exact;
+        }
+
+        private static int PacketizeInto(byte[] jpeg, ref byte[] buffer)
+        {
             const int payloadSize = 496;
             const int packetSize = 512;
             int packetCount = jpeg.Length / payloadSize + 1;
             int paddedCount = (packetCount + 3) / 4 * 4;
+            int totalBytes = paddedCount * packetSize;
             int remainder = jpeg.Length % payloadSize;
-            byte[] result = new byte[paddedCount * packetSize];
+            if (buffer == null || buffer.Length < totalBytes)
+                buffer = new byte[totalBytes];
 
             for (int packet = 0; packet < packetCount; packet++)
             {
                 int destination = packet * packetSize;
                 int length = packet == packetCount - 1 ? remainder : payloadSize;
-                result[destination] = 0x01;
-                result[destination + 1] = 0xFF;
-                Put32(result, destination + 2, jpeg.Length);
-                Put16(result, destination + 6, length);
-                result[destination + 8] = 0x01;
-                Put16(result, destination + 9, packetCount);
-                Put16(result, destination + 11, packet);
+                Array.Clear(buffer, destination, 16);
+                buffer[destination] = 0x01;
+                buffer[destination + 1] = 0xFF;
+                Put32(buffer, destination + 2, jpeg.Length);
+                Put16(buffer, destination + 6, length);
+                buffer[destination + 8] = 0x01;
+                Put16(buffer, destination + 9, packetCount);
+                Put16(buffer, destination + 11, packet);
                 if (length > 0)
-                    Buffer.BlockCopy(jpeg, packet * payloadSize, result, destination + 16, length);
+                    Buffer.BlockCopy(jpeg, packet * payloadSize, buffer, destination + 16, length);
+                if (length < payloadSize)
+                    Array.Clear(buffer, destination + 16 + length, payloadSize - length);
             }
-            return result;
+            int trailingOffset = packetCount * packetSize;
+            if (trailingOffset < totalBytes)
+                Array.Clear(buffer, trailingOffset, totalBytes - trailingOffset);
+            return totalBytes;
         }
 
         internal static bool TryGetTrofeoVariantDimensions(byte variantCode, out int width, out int height)
@@ -262,7 +279,7 @@ namespace LcdFusion.Drivers.Usb
             return changed;
         }
 
-        private DirectSendResult SendPackets(byte[] packets, int frameWidth, int frameHeight)
+        private DirectSendResult SendJpeg(byte[] jpeg, int frameWidth, int frameHeight)
         {
             bool panelChanged = false;
             DirectSendResult result;
@@ -277,13 +294,14 @@ namespace LcdFusion.Drivers.Usb
 
                     if (frameWidth != NativeWidth || frameHeight != NativeHeight)
                     {
-                        _cachedPackets = null;
+                        _cachedPacketLen = 0;
                         result = new DirectSendResult(true, Loc.T("st.active"));
                     }
                     else
                     {
-                        WritePacketsAndReadAckLocked(packets);
-                        _cachedPackets = packets;
+                        int packetLen = PacketizeInto(jpeg, ref _cachedPackets);
+                        WritePacketsAndReadAckLocked(_cachedPackets, packetLen);
+                        _cachedPacketLen = packetLen;
                         result = new DirectSendResult(true, Loc.T("st.active"));
                     }
                 }
@@ -351,11 +369,11 @@ namespace LcdFusion.Drivers.Usb
             }
         }
 
-        private void WritePacketsAndReadAckLocked(byte[] packets)
+        private void WritePacketsAndReadAckLocked(byte[] packets, int totalLength)
         {
-            for (int offset = 0; offset < packets.Length; offset += WriteChunkSize)
+            for (int offset = 0; offset < totalLength; offset += WriteChunkSize)
             {
-                int length = Math.Min(WriteChunkSize, packets.Length - offset);
+                int length = Math.Min(WriteChunkSize, totalLength - offset);
                 int transferred;
                 ErrorCode code = _writer.Write(packets, offset, length, 1000, out transferred);
                 if (code != ErrorCode.None || transferred != length)
@@ -409,7 +427,10 @@ namespace LcdFusion.Drivers.Usb
                 _usbDevice = null;
             }
             if (clearCache)
+            {
                 _cachedPackets = null;
+                _cachedPacketLen = 0;
+            }
 
             lock (_stateLock)
             {

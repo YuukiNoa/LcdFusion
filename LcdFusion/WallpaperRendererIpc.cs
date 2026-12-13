@@ -1058,7 +1058,105 @@ namespace LcdFusion
         private readonly Dictionary<string, object> _gpuSelection;
         private Dictionary<string, object> _lastSensors;
 
+        private sealed class CommandPipeQueue
+        {
+            private const int MaxQueuedCommands = 64;
+            private readonly object _qLock = new object();
+            private readonly Queue<KeyValuePair<string, string>> _queue = new Queue<KeyValuePair<string, string>>(16);
+            private readonly AutoResetEvent _wake = new AutoResetEvent(false);
+            private volatile bool _closed;
+
+            public void Enqueue(string cmdName, string line)
+            {
+                if (_closed || string.IsNullOrEmpty(line)) return;
+                lock (_qLock)
+                {
+                    if (_closed) return;
+                    bool isSensors = string.Equals(cmdName, "sensors", StringComparison.OrdinalIgnoreCase);
+                    if (isSensors && _queue.Count > 0)
+                    {
+                        // Coalesce stale pending sensor updates so periodic telemetry never backs up the queue.
+                        var filtered = new Queue<KeyValuePair<string, string>>(_queue.Count + 1);
+                        while (_queue.Count > 0)
+                        {
+                            var item = _queue.Dequeue();
+                            if (!string.Equals(item.Key, "sensors", StringComparison.OrdinalIgnoreCase))
+                                filtered.Enqueue(item);
+                        }
+                        while (filtered.Count > 0)
+                            _queue.Enqueue(filtered.Dequeue());
+                    }
+                    while (_queue.Count >= MaxQueuedCommands)
+                        _queue.Dequeue();
+                    _queue.Enqueue(new KeyValuePair<string, string>(cmdName ?? "", line));
+                }
+                try { _wake.Set(); } catch (ObjectDisposedException) { }
+            }
+
+            public void CloseAndEnqueueQuit()
+            {
+                lock (_qLock)
+                {
+                    if (_closed) return;
+                    _queue.Clear();
+                    _queue.Enqueue(new KeyValuePair<string, string>("quit", "{\"cmd\":\"quit\"}"));
+                    _closed = true;
+                }
+                try { _wake.Set(); } catch (ObjectDisposedException) { }
+            }
+
+            public void Close()
+            {
+                lock (_qLock)
+                {
+                    if (_closed) return;
+                    _closed = true;
+                    _queue.Clear();
+                }
+                try { _wake.Set(); } catch (ObjectDisposedException) { }
+            }
+
+            public bool TryDequeueOrWait(out string cmdName, out string line)
+            {
+                while (true)
+                {
+                    lock (_qLock)
+                    {
+                        if (_queue.Count > 0)
+                        {
+                            var item = _queue.Dequeue();
+                            cmdName = item.Key;
+                            line = item.Value;
+                            return true;
+                        }
+                        if (_closed)
+                        {
+                            cmdName = null;
+                            line = null;
+                            return false;
+                        }
+                    }
+                    try { _wake.WaitOne(); }
+                    catch (ObjectDisposedException)
+                    {
+                        cmdName = null;
+                        line = null;
+                        return false;
+                    }
+                }
+            }
+
+            public void DisposeWaitHandle()
+            {
+                try { _wake.Dispose(); } catch { }
+            }
+        }
+
         private RendererChildProcess _child;
+        private CommandPipeQueue _cmdQueue;
+        private Thread _stdinWriterThread;
+        private Thread _stdoutReaderThread;
+        private Thread _stderrReaderThread;
         private int _generation;
 
         private MemoryMappedFile _mmf;
@@ -1178,8 +1276,7 @@ namespace LcdFusion
                 lock (_sync)
                 {
                     if (_disposed || _view == null) return false;
-                    Thread.MemoryBarrier();
-                    ulong seq = _view.ReadUInt64(WallpaperIpcProtocol.OffsetFrameSeq);
+                    ulong seq = ReadShmUInt64Locked(WallpaperIpcProtocol.OffsetFrameSeq);
                     return seq > 0 && seq != _lastSeq;
                 }
             }
@@ -1208,9 +1305,8 @@ namespace LcdFusion
                         {
                             try
                             {
-                                Thread.MemoryBarrier();
-                                shmSeq = _view.ReadUInt64(WallpaperIpcProtocol.OffsetFrameSeq);
-                                shmState = _view.ReadUInt32(WallpaperIpcProtocol.OffsetState);
+                                shmSeq = ReadShmUInt64Locked(WallpaperIpcProtocol.OffsetFrameSeq);
+                                shmState = ReadShmUInt32Locked(WallpaperIpcProtocol.OffsetState);
                             }
                             catch { }
                         }
@@ -1228,8 +1324,7 @@ namespace LcdFusion
                         {
                             try
                             {
-                                Thread.MemoryBarrier();
-                                shmSeq = _view.ReadUInt64(WallpaperIpcProtocol.OffsetFrameSeq);
+                                shmSeq = ReadShmUInt64Locked(WallpaperIpcProtocol.OffsetFrameSeq);
                             }
                             catch { }
                         }
@@ -1457,36 +1552,69 @@ namespace LcdFusion
             }
         }
 
+        private unsafe ulong ReadShmUInt64Locked(int offset)
+        {
+            if (_disposed || _view == null) return 0UL;
+            byte* basePtr = null;
+            _view.SafeMemoryMappedViewHandle.AcquirePointer(ref basePtr);
+            try
+            {
+                if (basePtr == null) return 0UL;
+                return Volatile.Read(ref *(ulong*)(basePtr + offset));
+            }
+            finally
+            {
+                if (basePtr != null)
+                    _view.SafeMemoryMappedViewHandle.ReleasePointer();
+            }
+        }
+
+        private unsafe uint ReadShmUInt32Locked(int offset)
+        {
+            if (_disposed || _view == null) return 0u;
+            byte* basePtr = null;
+            _view.SafeMemoryMappedViewHandle.AcquirePointer(ref basePtr);
+            try
+            {
+                if (basePtr == null) return 0u;
+                return Volatile.Read(ref *(uint*)(basePtr + offset));
+            }
+            finally
+            {
+                if (basePtr != null)
+                    _view.SafeMemoryMappedViewHandle.ReleasePointer();
+            }
+        }
+
         private unsafe bool TryReadConsistentShmLocked(ref byte[] dest, out int outW, out int outH, out ulong outSeq)
         {
             outW = 0; outH = 0; outSeq = 0;
             if (_disposed || _view == null) return false;
-
-            Thread.MemoryBarrier();
-            uint magic = _view.ReadUInt32(WallpaperIpcProtocol.OffsetMagic);
-            if (magic != WallpaperIpcProtocol.Magic) return false;
-
-            int w = (int)_view.ReadUInt32(WallpaperIpcProtocol.OffsetWidth);
-            int h = (int)_view.ReadUInt32(WallpaperIpcProtocol.OffsetHeight);
-            int stride = (int)_view.ReadUInt32(WallpaperIpcProtocol.OffsetStride);
-            if (w != _width || h != _height || stride != w * 4 || w <= 0 || h <= 0) return false;
-
-            int slotBytes = stride * h;
-            if (dest == null || dest.Length != slotBytes)
-                dest = new byte[slotBytes];
 
             byte* basePtr = null;
             _view.SafeMemoryMappedViewHandle.AcquirePointer(ref basePtr);
             try
             {
                 if (basePtr == null) return false;
+
+                uint magic = Volatile.Read(ref *(uint*)(basePtr + WallpaperIpcProtocol.OffsetMagic));
+                if (magic != WallpaperIpcProtocol.Magic) return false;
+
+                int w = (int)Volatile.Read(ref *(uint*)(basePtr + WallpaperIpcProtocol.OffsetWidth));
+                int h = (int)Volatile.Read(ref *(uint*)(basePtr + WallpaperIpcProtocol.OffsetHeight));
+                int stride = (int)Volatile.Read(ref *(uint*)(basePtr + WallpaperIpcProtocol.OffsetStride));
+                if (w != _width || h != _height || stride != w * 4 || w <= 0 || h <= 0) return false;
+
+                int slotBytes = stride * h;
+                if (dest == null || dest.Length != slotBytes)
+                    dest = new byte[slotBytes];
+
                 for (int attempt = 0; attempt < 3; attempt++)
                 {
-                    ulong seqBefore = _view.ReadUInt64(WallpaperIpcProtocol.OffsetFrameSeq);
+                    ulong seqBefore = Volatile.Read(ref *(ulong*)(basePtr + WallpaperIpcProtocol.OffsetFrameSeq));
                     if (seqBefore == 0) return false;
-                    Thread.MemoryBarrier();
 
-                    uint slot = _view.ReadUInt32(WallpaperIpcProtocol.OffsetActiveSlot) & 1u;
+                    uint slot = Volatile.Read(ref *(uint*)(basePtr + WallpaperIpcProtocol.OffsetActiveSlot)) & 1u;
                     long offset = WallpaperIpcProtocol.HeaderSize + (long)slot * slotBytes;
                     fixed (byte* pDst = dest)
                     {
@@ -1494,7 +1622,7 @@ namespace LcdFusion
                     }
                     Thread.MemoryBarrier();
 
-                    ulong seqAfter = _view.ReadUInt64(WallpaperIpcProtocol.OffsetFrameSeq);
+                    ulong seqAfter = Volatile.Read(ref *(ulong*)(basePtr + WallpaperIpcProtocol.OffsetFrameSeq));
                     if (seqAfter == seqBefore)
                     {
                         outW = w;
@@ -1523,8 +1651,7 @@ namespace LcdFusion
             {
                 if (_disposed || _view == null || expectedW != _width || expectedH != _height) return false;
 
-                Thread.MemoryBarrier();
-                ulong seq = _view.ReadUInt64(WallpaperIpcProtocol.OffsetFrameSeq);
+                ulong seq = ReadShmUInt64Locked(WallpaperIpcProtocol.OffsetFrameSeq);
                 int slotBytes = expectedW * expectedH * 4;
                 if (seq == 0) return false;
 
@@ -1550,8 +1677,7 @@ namespace LcdFusion
             {
                 if (_disposed || _view == null) return _hasFrame ? _frameBitmap : null;
 
-                Thread.MemoryBarrier();
-                ulong seqCheck = _view.ReadUInt64(WallpaperIpcProtocol.OffsetFrameSeq);
+                ulong seqCheck = ReadShmUInt64Locked(WallpaperIpcProtocol.OffsetFrameSeq);
                 if (seqCheck == 0 || (seqCheck == _bitmapSeq && _bitmapSeq != 0 && _hasFrame && _frameBitmap != null))
                     return _hasFrame ? _frameBitmap : null;
 
@@ -1692,17 +1818,29 @@ namespace LcdFusion
 
             int gen = ++_generation;
             _child = child;
+            if (_cmdQueue != null) _cmdQueue.Close();
+            var cmdQueue = new CommandPipeQueue();
+            _cmdQueue = cmdQueue;
             _isDeElevated = child.IsDeElevated;
             _launchMode = child.LaunchMode;
             AppLogger.Info("WpeIpc:" + _screenTag, string.Format(
                 "Started child gen={0} pid={1} mode={2} deElevated={3} size={4}x{5} logical={6}x{7} fps={8} fit={9} paused={10} shm='{11}' dir='{12}'",
                 gen, child.ProcessId, child.LaunchMode, child.IsDeElevated, _width, _height, _logicalWidth, _logicalHeight, _fps, _fit, _paused, _shmName, _wallpaperDir));
 
+            var writerThread = new Thread(() => WriteStdinLoop(child, gen, cmdQueue))
+            {
+                IsBackground = true,
+                Name = "WPE-Stdin-" + _screenTag + "-" + gen
+            };
+            _stdinWriterThread = writerThread;
+            writerThread.Start();
+
             var stdoutThread = new Thread(() => ReadStdoutLoop(child, gen))
             {
                 IsBackground = true,
                 Name = "WPE-Stdout-" + _screenTag + "-" + gen
             };
+            _stdoutReaderThread = stdoutThread;
             stdoutThread.Start();
 
             if (child.Stderr != null)
@@ -1712,7 +1850,12 @@ namespace LcdFusion
                     IsBackground = true,
                     Name = "WPE-Stderr-" + _screenTag + "-" + gen
                 };
+                _stderrReaderThread = stderrThread;
                 stderrThread.Start();
+            }
+            else
+            {
+                _stderrReaderThread = null;
             }
 
             var loadCmd = new Dictionary<string, object>
@@ -1760,8 +1903,14 @@ namespace LcdFusion
         {
             RendererChildProcess child = _child;
             _child = null;
+            CommandPipeQueue queue = _cmdQueue;
+            _cmdQueue = null;
+            _stdinWriterThread = null;
+            _stdoutReaderThread = null;
+            _stderrReaderThread = null;
             _readyReceived = false;
             _healthyWatch.Reset();
+            if (queue != null) queue.Close();
             if (child != null)
             {
                 try { child.Kill(); } catch { }
@@ -1777,6 +1926,12 @@ namespace LcdFusion
             AppLogger.Warn("WpeIpc:" + _screenTag, string.Format(
                 "Child exited unexpectedly: gen={0} pid={1} exitCode={2} (0x{2:X}) fatal={3} ready={4} lastSeq={5}",
                 _generation, pid, exitCode, _fatalProtocolError, _readyReceived, _lastSeq));
+            CommandPipeQueue queue = _cmdQueue;
+            _cmdQueue = null;
+            _stdinWriterThread = null;
+            _stdoutReaderThread = null;
+            _stderrReaderThread = null;
+            if (queue != null) queue.Close();
             try { _child.Dispose(); } catch { }
             _child = null;
             _readyReceived = false;
@@ -1887,30 +2042,52 @@ namespace LcdFusion
 
         private void SendRawCommandLocked(string cmdName, string line)
         {
+            if (_child == null || _cmdQueue == null || _child.HasExited) return;
+            _cmdQueue.Enqueue(cmdName, line);
+        }
+
+        private void WriteStdinLoop(RendererChildProcess child, int generation, CommandPipeQueue queue)
+        {
             try
             {
-                if (_child == null || _child.Stdin == null || _child.HasExited) return;
-                if (!string.Equals(cmdName, "sensors", StringComparison.OrdinalIgnoreCase))
+                string cmdName, line;
+                while (queue.TryDequeueOrWait(out cmdName, out line))
                 {
-                    AppLogger.Info("WpeIpc:" + _screenTag, "TX[pid=" + _child.ProcessId + "] " + line);
+                    StreamWriter writer = child.Stdin;
+                    if (writer == null || child.HasExited) break;
+                    if (!string.Equals(cmdName, "sensors", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AppLogger.Info("WpeIpc:" + _screenTag, "TX[pid=" + child.ProcessId + "] " + line);
+                    }
+                    else if (!_firstSensorsLogged)
+                    {
+                        _firstSensorsLogged = true;
+                        AppLogger.Info("WpeIpc:" + _screenTag, "TX[pid=" + child.ProcessId + "] first sensors payload sent");
+                    }
+                    writer.WriteLine(line);
                 }
-                else if (!_firstSensorsLogged)
-                {
-                    _firstSensorsLogged = true;
-                    AppLogger.Info("WpeIpc:" + _screenTag, "TX[pid=" + _child.ProcessId + "] first sensors payload sent");
-                }
-                _child.Stdin.WriteLine(line);
             }
             catch (Exception ex)
             {
-                AppLogger.Error("WpeIpc:" + _screenTag, "SendCommandLocked failed", ex);
-                if (!_fatalProtocolError && !_pendingRestart)
+                if (!_disposed)
                 {
-                    _lastErrorCode = "IPC_WRITE_ERROR";
-                    _lastError = "Renderer IPC error: " + ex.Message;
-                    KillAndDetachChildLocked();
-                    ScheduleOrExhaustRestartLocked(-4, _lastError);
+                    AppLogger.Error("WpeIpc:" + _screenTag, "WriteStdinLoop failed", ex);
+                    lock (_sync)
+                    {
+                        if (!_disposed && generation == _generation && ReferenceEquals(_child, child) &&
+                            !_fatalProtocolError && !_pendingRestart)
+                        {
+                            _lastErrorCode = "IPC_WRITE_ERROR";
+                            _lastError = "Renderer IPC error: " + ex.Message;
+                            KillAndDetachChildLocked();
+                            ScheduleOrExhaustRestartLocked(-4, _lastError);
+                        }
+                    }
                 }
+            }
+            finally
+            {
+                queue.DisposeWaitHandle();
             }
         }
 
@@ -2083,6 +2260,10 @@ namespace LcdFusion
         public void Dispose()
         {
             RendererChildProcess child;
+            CommandPipeQueue queue;
+            Thread writerThread;
+            Thread stdoutThread;
+            Thread stderrThread;
             MemoryMappedFile mmf;
             MemoryMappedViewAccessor view;
             Bitmap bmp;
@@ -2095,6 +2276,14 @@ namespace LcdFusion
 
                 child = _child;
                 _child = null;
+                queue = _cmdQueue;
+                _cmdQueue = null;
+                writerThread = _stdinWriterThread;
+                _stdinWriterThread = null;
+                stdoutThread = _stdoutReaderThread;
+                _stdoutReaderThread = null;
+                stderrThread = _stderrReaderThread;
+                _stderrReaderThread = null;
                 mmf = _mmf;
                 view = _view;
                 _mmf = null;
@@ -2105,15 +2294,22 @@ namespace LcdFusion
             }
 
             // Perform blocking quit/WaitForExit(400)/Kill strictly OUTSIDE _sync so engine/UI locks are never held.
+            if (queue != null)
+            {
+                if (child != null && !child.HasExited)
+                    queue.CloseAndEnqueueQuit();
+                else
+                    queue.Close();
+            }
+
+            if (writerThread != null && writerThread != Thread.CurrentThread)
+            {
+                try { writerThread.Join(150); } catch { }
+            }
+
             if (child != null)
             {
-                try
-                {
-                    if (child.Stdin != null && !child.HasExited)
-                        child.Stdin.WriteLine("{\"cmd\":\"quit\"}");
-                }
-                catch { }
-
+                // Close stdin and wait/kill child first so stdout/stderr reach natural EOF before stream disposal.
                 child.CloseStdin();
 
                 try
@@ -2122,6 +2318,15 @@ namespace LcdFusion
                         child.Kill();
                 }
                 catch { }
+
+                if (stdoutThread != null && stdoutThread != Thread.CurrentThread)
+                {
+                    try { stdoutThread.Join(150); } catch { }
+                }
+                if (stderrThread != null && stderrThread != Thread.CurrentThread)
+                {
+                    try { stderrThread.Join(150); } catch { }
+                }
 
                 try { child.Dispose(); } catch { }
             }

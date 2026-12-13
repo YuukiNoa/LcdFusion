@@ -26,6 +26,7 @@ namespace LcdFusion
             public long LastRenderMs;
             public ulong LastSourceSeq;
             public bool Dirty = true;
+            public Bitmap RenderBitmap;
         }
 
         private readonly Dictionary<string, PreviewSlot> _previewSlots =
@@ -130,6 +131,7 @@ namespace LcdFusion
             List<KeyValuePair<string, ScreenProfileEntry>> toApply = null;
             List<string> unpluggedKeysToDispose = null;
             bool anyAttached = false;
+            bool needSyncDrain = false;
 
             lock (_lock)
             {
@@ -204,6 +206,7 @@ namespace LcdFusion
                         unpluggedKeysToDispose.Add(kv.Key);
                     }
                 }
+                needSyncDrain = !_alive && _pendingDispose.Count > 0;
             }
 
             // Execute all USB/HID/serial I/O and driver/renderer teardown OUTSIDE _lock.
@@ -213,8 +216,10 @@ namespace LcdFusion
                 {
                     try { DeviceRegistry.RemoveAndDisposeDriver(unpluggedKeysToDispose[i]); } catch { }
                 }
-                DrainPendingDisposeOffLock(asyncWhenAlive: true);
             }
+            // When Loop is alive, quiescent-state disposal runs exclusively on the Loop thread at tick boundary.
+            if (needSyncDrain)
+                DrainPendingDisposeOffLock(asyncWhenAlive: false);
 
             if (toApply != null)
             {
@@ -478,6 +483,7 @@ namespace LcdFusion
                 MarkPreviewSlotDirtyLocked(_previewScreenKey);
             }
             SignalLoopWake();
+            SignalSensorWake();
         }
 
         public void SetPreviewEnabled(bool enabled)
@@ -494,6 +500,7 @@ namespace LcdFusion
             if (!enabled)
             {
                 TrimPreviewBuffers();
+                SignalLoopWake();
             }
             else
             {
@@ -765,46 +772,63 @@ namespace LcdFusion
 
                 Dictionary<string, object> typedProps = WallpaperCatalog.ConvertPropsToTypedMap(initialProps, entry.Properties);
                 Dictionary<string, object> gpuPayload = SnapshotWallpaperGpuPayload();
-                bool targetOn;
+                bool canSpawn;
                 lock (_lock)
                 {
+                    if (_disposed) return false;
                     ScreenSlot checkSlot;
                     if (string.IsNullOrEmpty(screenKey) || !_slots.TryGetValue(screenKey, out checkSlot)) return false;
-                    targetOn = checkSlot.Target;
+                    bool displaySuspended = _displayOff && _screenOffBehavior != ScreenOffBehavior.RunNormally;
+                    canSpawn = checkSlot.Target && !displaySuspended;
                 }
-                WallpaperFrameSource source = targetOn
+                WallpaperFrameSource source = canSpawn
                     ? new WallpaperFrameSource(screenKey, rendererExe, entry.Directory, assetsDir, rw, rh, fps, typedProps, gpuPayload, FitMode.Fill, lw, lh)
                     : null;
+                WallpaperFrameSource orphanSource = null;
                 SensorReading snapSensors = null;
+                bool installed = false;
                 lock (_lock)
                 {
                     ScreenSlot slot;
-                    if (string.IsNullOrEmpty(screenKey) || !_slots.TryGetValue(screenKey, out slot))
+                    if (_disposed || string.IsNullOrEmpty(screenKey) || !_slots.TryGetValue(screenKey, out slot))
                     {
-                        if (source != null) source.Dispose();
-                        return false;
+                        orphanSource = source;
+                        source = null;
                     }
-                    ReplaceSourceLocked(slot.Scene, source);
-                    slot.Scene.MediaBytes = null;
-                    slot.Scene.MediaBlobRef = "";
-                    slot.Scene.MediaName = entry.DisplayTitle;
-                    slot.Scene.MediaPath = entry.Directory;
-                    slot.Scene.WallpaperType = entry.Type ?? "scene";
-                    slot.Scene.WallpaperProps.Clear();
-                    if (initialProps != null)
+                    else
                     {
-                        foreach (KeyValuePair<string, string> kv in initialProps)
-                            if (!string.IsNullOrEmpty(kv.Key)) slot.Scene.WallpaperProps[kv.Key] = kv.Value ?? "";
+                        bool displaySuspended = _displayOff && _screenOffBehavior != ScreenOffBehavior.RunNormally;
+                        bool canAttach = slot.Target && !displaySuspended;
+                        if (!canAttach && source != null)
+                        {
+                            orphanSource = source;
+                            source = null;
+                        }
+                        ReplaceSourceLocked(slot.Scene, source);
+                        slot.Scene.MediaBytes = null;
+                        slot.Scene.MediaBlobRef = "";
+                        slot.Scene.MediaName = entry.DisplayTitle;
+                        slot.Scene.MediaPath = entry.Directory;
+                        slot.Scene.WallpaperType = entry.Type ?? "scene";
+                        slot.Scene.WallpaperProps.Clear();
+                        if (initialProps != null)
+                        {
+                            foreach (KeyValuePair<string, string> kv in initialProps)
+                                if (!string.IsNullOrEmpty(kv.Key)) slot.Scene.WallpaperProps[kv.Key] = kv.Value ?? "";
+                        }
+                        if (clearOverlays) slot.Scene.Overlays.Clear();
+                        slot.Scene.Background = BackgroundKind.Wallpaper;
+                        slot.Scene.Scale = 1.0; slot.Scene.ScaleX = 1.0; slot.Scene.ScaleY = 1.0;
+                        slot.Scene.PanX = 0; slot.Scene.PanY = 0; slot.Scene.Rotation = 0; slot.Scene.FlipH = false;
+                        slot.Scene.Fit = FitMode.Fill;
+                        if (source != null && slot.Scene.IsWebWallpaper() && _sensors != null && _sensors.Available)
+                            snapSensors = _sensors;
+                        MarkSlotDirtyLocked(slot);
+                        installed = true;
                     }
-                    if (clearOverlays) slot.Scene.Overlays.Clear();
-                    slot.Scene.Background = BackgroundKind.Wallpaper;
-                    slot.Scene.Scale = 1.0; slot.Scene.ScaleX = 1.0; slot.Scene.ScaleY = 1.0;
-                    slot.Scene.PanX = 0; slot.Scene.PanY = 0; slot.Scene.Rotation = 0; slot.Scene.FlipH = false;
-                    slot.Scene.Fit = FitMode.Fill;
-                    if (source != null && slot.Scene.IsWebWallpaper() && _sensors != null && _sensors.Available)
-                        snapSensors = _sensors;
-                    if (targetOn) MarkSlotDirtyLocked(slot);
                 }
+                if (orphanSource != null) { try { orphanSource.Dispose(); } catch { } }
+                if (!installed) return false;
                 if (snapSensors != null && source != null) source.SetSensors(BuildSensorPayload(snapSensors));
                 SignalLoopWake();
                 SignalSensorWake();
@@ -909,11 +933,44 @@ namespace LcdFusion
             CopyScene(ScreenKeys.FromLegacy(from), ScreenKeys.FromLegacy(to));
         }
 
+        private sealed class PendingBlobSave
+        {
+            public LcdScene Scene;
+            public SceneData Data;
+            public byte[] Bytes;
+            public string NameHint;
+        }
+
+        private void FlushPendingBlobSavesOffLock(List<PendingBlobSave> pending)
+        {
+            if (pending == null || pending.Count == 0) return;
+            for (int i = 0; i < pending.Count; i++)
+            {
+                PendingBlobSave item = pending[i];
+                string blobRef = ProfileService.SaveMediaBlob(item.Bytes, item.NameHint);
+                if (!string.IsNullOrEmpty(blobRef))
+                {
+                    item.Data.MediaBlobRef = blobRef;
+                    lock (_lock)
+                    {
+                        if (item.Scene != null && ReferenceEquals(item.Scene.MediaBytes, item.Bytes) && string.IsNullOrEmpty(item.Scene.MediaBlobRef))
+                            item.Scene.MediaBlobRef = blobRef;
+                    }
+                }
+                else
+                {
+                    item.Data.MediaData = item.Bytes; // fallback if blob storage unavailable
+                }
+            }
+        }
+
         public void CopyScene(string fromKey, string toKey)
         {
             if (string.Equals(fromKey, toKey, StringComparison.OrdinalIgnoreCase)) return;
+            List<PendingBlobSave> pendingBlobs = null;
             SceneData data;
-            lock (_lock) { data = ToData(GetSlotOrFallbackLocked(fromKey).Scene); }
+            lock (_lock) { data = ToDataSnapshotLocked(GetSlotOrFallbackLocked(fromKey).Scene, ref pendingBlobs); }
+            FlushPendingBlobSavesOffLock(pendingBlobs);
             ApplyScene(toKey, data);
         }
 
@@ -921,13 +978,15 @@ namespace LcdFusion
 
         public ProfileData Capture(bool targetValk, bool targetBoWei, bool targetThermal, ScreenId activeScreen)
         {
+            List<PendingBlobSave> pendingBlobs = null;
+            ProfileData p;
             lock (_lock)
             {
-                var p = new ProfileData
+                p = new ProfileData
                 {
-                    Valk = ToData(_slots[ScreenKeys.Valkyrie].Scene),
-                    BoWei = ToData(_slots[ScreenKeys.BoWei].Scene),
-                    Thermal = ToData(_slots[ScreenKeys.Thermalright].Scene),
+                    Valk = ToDataSnapshotLocked(_slots[ScreenKeys.Valkyrie].Scene, ref pendingBlobs),
+                    BoWei = ToDataSnapshotLocked(_slots[ScreenKeys.BoWei].Scene, ref pendingBlobs),
+                    Thermal = ToDataSnapshotLocked(_slots[ScreenKeys.Thermalright].Scene, ref pendingBlobs),
                     TargetValk = targetValk,
                     TargetBoWei = targetBoWei,
                     TargetThermal = targetThermal,
@@ -952,7 +1011,7 @@ namespace LcdFusion
                     {
                         ScreenKey = kv.Key,
                         Target = kv.Value.Target,
-                        Scene = ToData(kv.Value.Scene)
+                        Scene = ToDataSnapshotLocked(kv.Value.Scene, ref pendingBlobs)
                     });
                 }
 
@@ -962,14 +1021,21 @@ namespace LcdFusion
                     if (!capturedKeys.Contains(kv.Key) && kv.Value != null)
                         p.DynamicScreens.Add(kv.Value);
                 }
-
-                return p;
             }
+            FlushPendingBlobSavesOffLock(pendingBlobs);
+            return p;
         }
 
         public void Apply(ProfileData p)
         {
             if (p == null) return;
+            lock (_lock)
+            {
+                ScreenSlot slot;
+                if (_slots.TryGetValue(ScreenKeys.Valkyrie, out slot)) slot.Target = p.TargetValk;
+                if (p.BoWei != null && _slots.TryGetValue(ScreenKeys.BoWei, out slot)) slot.Target = p.TargetBoWei;
+                if (_slots.TryGetValue(ScreenKeys.Thermalright, out slot)) slot.Target = p.TargetThermal;
+            }
             ApplyScene(ScreenKeys.Valkyrie, p.Valk, spawnWallpaper: p.TargetValk);
             if (p.BoWei != null) ApplyScene(ScreenKeys.BoWei, p.BoWei, spawnWallpaper: p.TargetBoWei);
             ApplyScene(ScreenKeys.Thermalright, p.Thermal, spawnWallpaper: p.TargetThermal);
@@ -991,21 +1057,22 @@ namespace LcdFusion
             }
         }
 
-        private static SceneData ToData(LcdScene s)
+        private static SceneData ToDataSnapshotLocked(LcdScene s, ref List<PendingBlobSave> pendingBlobs)
         {
             string blobRef = "";
-            byte[] inlineData = null;
+            byte[] pendingBytes = null;
+            string pendingHint = "";
             if (s.Background != BackgroundKind.Wallpaper && s.MediaBytes != null && s.MediaBytes.Length > 0)
             {
-                if (string.IsNullOrEmpty(s.MediaBlobRef))
-                {
-                    string nameHint = !string.IsNullOrEmpty(s.MediaPath) ? s.MediaPath : s.MediaName;
-                    s.MediaBlobRef = ProfileService.SaveMediaBlob(s.MediaBytes, nameHint);
-                }
                 if (!string.IsNullOrEmpty(s.MediaBlobRef))
+                {
                     blobRef = s.MediaBlobRef;
+                }
                 else
-                    inlineData = s.MediaBytes; // fallback if blob storage unavailable
+                {
+                    pendingBytes = s.MediaBytes;
+                    pendingHint = !string.IsNullOrEmpty(s.MediaPath) ? s.MediaPath : s.MediaName;
+                }
             }
 
             var d = new SceneData
@@ -1013,7 +1080,7 @@ namespace LcdFusion
                 Background = (int)s.Background,
                 MediaPath = s.MediaPath,
                 MediaBlobRef = blobRef,
-                MediaData = inlineData,
+                MediaData = null,
                 WallpaperType = s.WallpaperType ?? "",
                 BgColorArgb = s.BgColor.ToArgb(),
                 Rotation = s.Rotation,
@@ -1028,6 +1095,11 @@ namespace LcdFusion
                 AccentColorArgb = s.AccentColor.ToArgb(),
                 RoundMask = s.RoundMask
             };
+            if (pendingBytes != null)
+            {
+                if (pendingBlobs == null) pendingBlobs = new List<PendingBlobSave>(4);
+                pendingBlobs.Add(new PendingBlobSave { Scene = s, Data = d, Bytes = pendingBytes, NameHint = pendingHint });
+            }
             foreach (KeyValuePair<string, string> kv in s.WallpaperProps)
                 d.WallpaperProps.Add(new WallpaperPropEntry { Key = kv.Key, Value = kv.Value ?? "" });
             foreach (Overlay o in s.Overlays)
@@ -1092,21 +1164,31 @@ namespace LcdFusion
                         wallpaperType = entry.Type ?? "scene";
                         if (spawnWallpaper)
                         {
-                            int rw, rh, lw, lh;
-                            EffectiveWallpaperSizes(screenKey, out rw, out rh, out lw, out lh);
-                            int fps = EffectiveWallpaperFps(screenKey);
-                            var propStrings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                            if (d.WallpaperProps != null)
+                            bool canSpawnNow;
+                            lock (_lock)
                             {
-                                foreach (WallpaperPropEntry pe in d.WallpaperProps)
-                                    if (pe != null && !string.IsNullOrEmpty(pe.Key)) propStrings[pe.Key] = pe.Value ?? "";
+                                ScreenSlot checkSlot;
+                                bool displaySuspended = _displayOff && _screenOffBehavior != ScreenOffBehavior.RunNormally;
+                                canSpawnNow = !_disposed && !displaySuspended && _slots.TryGetValue(screenKey, out checkSlot) && checkSlot.Target;
                             }
-                            Dictionary<string, object> typedProps = WallpaperCatalog.ConvertPropsToTypedMap(propStrings, entry.Properties);
-                            Dictionary<string, object> gpuPayload = SnapshotWallpaperGpuPayload();
-                            AppLogger.Info("Engine", string.Format(
-                                "ApplyScene[{0}]: Loading Wallpaper type='{1}' dir='{2}' size={3}x{4} logical={5}x{6} fps={7} fit={8} renderer='{9}'",
-                                screenKey, entry.Type ?? "scene", entry.Directory, rw, rh, lw, lh, fps, fit, rendererExe));
-                            source = new WallpaperFrameSource(screenKey, rendererExe, entry.Directory, ResolvedWallpaperAssetsDir(), rw, rh, fps, typedProps, gpuPayload, fit, lw, lh);
+                            if (canSpawnNow)
+                            {
+                                int rw, rh, lw, lh;
+                                EffectiveWallpaperSizes(screenKey, out rw, out rh, out lw, out lh);
+                                int fps = EffectiveWallpaperFps(screenKey);
+                                var propStrings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                                if (d.WallpaperProps != null)
+                                {
+                                    foreach (WallpaperPropEntry pe in d.WallpaperProps)
+                                        if (pe != null && !string.IsNullOrEmpty(pe.Key)) propStrings[pe.Key] = pe.Value ?? "";
+                                }
+                                Dictionary<string, object> typedProps = WallpaperCatalog.ConvertPropsToTypedMap(propStrings, entry.Properties);
+                                Dictionary<string, object> gpuPayload = SnapshotWallpaperGpuPayload();
+                                AppLogger.Info("Engine", string.Format(
+                                    "ApplyScene[{0}]: Loading Wallpaper type='{1}' dir='{2}' size={3}x{4} logical={5}x{6} fps={7} fit={8} renderer='{9}'",
+                                    screenKey, entry.Type ?? "scene", entry.Directory, rw, rh, lw, lh, fps, fit, rendererExe));
+                                source = new WallpaperFrameSource(screenKey, rendererExe, entry.Directory, ResolvedWallpaperAssetsDir(), rw, rh, fps, typedProps, gpuPayload, fit, lw, lh);
+                            }
                         }
                     }
                     else
@@ -1138,63 +1220,77 @@ namespace LcdFusion
                 blobRef = "";
             }
 
+            IBackgroundSource orphanSource = null;
             SensorReading snapSensors = null;
+            bool installed = false;
             lock (_lock)
             {
                 ScreenSlot slot;
-                if (!_slots.TryGetValue(screenKey, out slot))
+                if (_disposed || !_slots.TryGetValue(screenKey, out slot))
                 {
-                    if (source != null) source.Dispose();
-                    return;
+                    orphanSource = source;
+                    source = null;
                 }
-                LcdScene s = slot.Scene;
-                ReplaceSourceLocked(s, source);
-                s.MediaBytes = data;
-                s.MediaBlobRef = blobRef;
-                s.Background = bg;
-                s.MediaPath = d.MediaPath ?? "";
-                s.MediaName = mediaName;
-                s.WallpaperType = wallpaperType;
-                s.WallpaperProps.Clear();
-                if (bg == BackgroundKind.Wallpaper && d.WallpaperProps != null)
+                else
                 {
-                    foreach (WallpaperPropEntry pe in d.WallpaperProps)
-                        if (pe != null && !string.IsNullOrEmpty(pe.Key)) s.WallpaperProps[pe.Key] = pe.Value ?? "";
-                }
-                s.BgColor = Color.FromArgb(d.BgColorArgb == 0 ? Color.FromArgb(11, 13, 18).ToArgb() : d.BgColorArgb);
-                s.Rotation = d.Rotation;
-                s.FlipH = d.FlipH;
-                s.Scale = d.Scale <= 0 ? 1.0 : d.Scale;
-                s.ScaleX = d.ScaleX <= 0 ? 1.0 : d.ScaleX;
-                s.ScaleY = d.ScaleY <= 0 ? 1.0 : d.ScaleY;
-                s.PanX = d.PanX;
-                s.PanY = d.PanY;
-                s.Fit = fit;
-                s.DashboardId = DashboardRenderer.NormalizeId(d.DashboardId);
-                s.AccentColor = d.AccentColorArgb == 0 ? Color.FromArgb(94, 139, 255) : Color.FromArgb(d.AccentColorArgb);
-                s.RoundMask = d.RoundMask;
-                s.Overlays.Clear();
-                if (d.Overlays != null)
-                {
-                    foreach (OverlayData od in d.Overlays)
+                    bool displaySuspended = _displayOff && _screenOffBehavior != ScreenOffBehavior.RunNormally;
+                    if (source is WallpaperFrameSource && (!slot.Target || displaySuspended))
                     {
-                        s.Overlays.Add(new Overlay
-                        {
-                            Kind = (OverlayKind)od.Kind,
-                            Text = od.Text ?? "",
-                            X = od.X,
-                            Y = od.Y,
-                            Size = od.Size > 0 ? od.Size : 0.2,
-                            Rotation = od.Rotation,
-                            Color = Color.FromArgb(od.ColorArgb == 0 ? Color.White.ToArgb() : od.ColorArgb),
-                            ShowLabel = od.ShowLabel
-                        });
+                        orphanSource = source;
+                        source = null;
                     }
+                    LcdScene s = slot.Scene;
+                    ReplaceSourceLocked(s, source);
+                    s.MediaBytes = data;
+                    s.MediaBlobRef = blobRef;
+                    s.Background = bg;
+                    s.MediaPath = d.MediaPath ?? "";
+                    s.MediaName = mediaName;
+                    s.WallpaperType = wallpaperType;
+                    s.WallpaperProps.Clear();
+                    if (bg == BackgroundKind.Wallpaper && d.WallpaperProps != null)
+                    {
+                        foreach (WallpaperPropEntry pe in d.WallpaperProps)
+                            if (pe != null && !string.IsNullOrEmpty(pe.Key)) s.WallpaperProps[pe.Key] = pe.Value ?? "";
+                    }
+                    s.BgColor = Color.FromArgb(d.BgColorArgb == 0 ? Color.FromArgb(11, 13, 18).ToArgb() : d.BgColorArgb);
+                    s.Rotation = d.Rotation;
+                    s.FlipH = d.FlipH;
+                    s.Scale = d.Scale <= 0 ? 1.0 : d.Scale;
+                    s.ScaleX = d.ScaleX <= 0 ? 1.0 : d.ScaleX;
+                    s.ScaleY = d.ScaleY <= 0 ? 1.0 : d.ScaleY;
+                    s.PanX = d.PanX;
+                    s.PanY = d.PanY;
+                    s.Fit = fit;
+                    s.DashboardId = DashboardRenderer.NormalizeId(d.DashboardId);
+                    s.AccentColor = d.AccentColorArgb == 0 ? Color.FromArgb(94, 139, 255) : Color.FromArgb(d.AccentColorArgb);
+                    s.RoundMask = d.RoundMask;
+                    s.Overlays.Clear();
+                    if (d.Overlays != null)
+                    {
+                        foreach (OverlayData od in d.Overlays)
+                        {
+                            s.Overlays.Add(new Overlay
+                            {
+                                Kind = (OverlayKind)od.Kind,
+                                Text = od.Text ?? "",
+                                X = od.X,
+                                Y = od.Y,
+                                Size = od.Size > 0 ? od.Size : 0.2,
+                                Rotation = od.Rotation,
+                                Color = Color.FromArgb(od.ColorArgb == 0 ? Color.White.ToArgb() : od.ColorArgb),
+                                ShowLabel = od.ShowLabel
+                            });
+                        }
+                    }
+                    if (s.IsWebWallpaper() && _sensors != null && _sensors.Available)
+                        snapSensors = _sensors;
+                    MarkSlotDirtyLocked(slot);
+                    installed = true;
                 }
-                if (s.IsWebWallpaper() && _sensors != null && _sensors.Available)
-                    snapSensors = _sensors;
-                MarkSlotDirtyLocked(slot);
             }
+            if (orphanSource != null) { try { orphanSource.Dispose(); } catch { } }
+            if (!installed) return;
             var wpeSource = source as WallpaperFrameSource;
             if (snapSensors != null && wpeSource != null)
                 wpeSource.SetSensors(BuildSensorPayload(snapSensors));
@@ -1369,7 +1465,6 @@ namespace LcdFusion
                 lock (_previewLock)
                 {
                     _previewReady = null;
-                    _previewWriting = null;
                     _previewReading = null;
                     _previewReadyWidth = 0;
                     _previewReadyHeight = 0;
@@ -1380,7 +1475,6 @@ namespace LcdFusion
                     foreach (PreviewSlot slot in _previewSlots.Values)
                     {
                         slot.Ready = null;
-                        slot.Writing = null;
                         slot.Reading = null;
                         slot.ReadyWidth = 0;
                         slot.ReadyHeight = 0;
@@ -1389,6 +1483,36 @@ namespace LcdFusion
                         slot.ReadingHeight = 0;
                         slot.ReadingSeq = 0;
                         slot.Dirty = true;
+                    }
+                }
+            }
+            // Writing buffers & reusable preview bitmaps are owned exclusively by the Loop thread.
+            _trimPreviewWritingPending = true;
+        }
+
+        private void TrimPreviewWritingOnLoopThreadIfNeeded()
+        {
+            if (!_trimPreviewWritingPending) return;
+            _trimPreviewWritingPending = false;
+            bool previewOn;
+            lock (_lock) { previewOn = _previewEnabled; }
+            if (previewOn) return;
+
+            _previewWriting = null;
+            if (_singlePreviewBitmap != null)
+            {
+                try { _singlePreviewBitmap.Dispose(); } catch { }
+                _singlePreviewBitmap = null;
+            }
+            lock (_previewLock)
+            {
+                foreach (PreviewSlot slot in _previewSlots.Values)
+                {
+                    slot.Writing = null;
+                    if (slot.RenderBitmap != null)
+                    {
+                        try { slot.RenderBitmap.Dispose(); } catch { }
+                        slot.RenderBitmap = null;
                     }
                 }
             }
@@ -1481,37 +1605,127 @@ namespace LcdFusion
             NotifyPreviewFrameReady(slot.ScreenKey);
         }
 
-        // Shares an already-rendered full-resolution BGRA frame directly into a matching-size preview slot
-        // so streaming + preview don't double-render the exact same frame in a single engine tick.
-        private void TryShareStreamedBgraWithPreview(string screenKey, byte[] bgra, int canvasW, int canvasH, long now, ulong sourceSeq, long renderedSceneVersion)
+        private static unsafe void DownscaleBgraPtr(byte* srcBase, int srcStride, int srcW, int srcH, byte[] dst, int dstW, int dstH)
         {
-            if (bgra == null) return;
+            int dstStride = dstW * 4;
+            fixed (byte* dstBase = dst)
+            {
+                if (srcW == dstW && srcH == dstH)
+                {
+                    if (srcStride == dstStride)
+                    {
+                        long total = (long)dstStride * dstH;
+                        Buffer.MemoryCopy(srcBase, dstBase, total, total);
+                    }
+                    else
+                    {
+                        for (int y = 0; y < dstH; y++)
+                            Buffer.MemoryCopy(srcBase + (long)y * srcStride, dstBase + (long)y * dstStride, dstStride, dstStride);
+                    }
+                    return;
+                }
+
+                // Fixed-point 16.16 bilinear downscale (zero allocations, zero GDI+).
+                long stepX = ((long)srcW << 16) / dstW;
+                long stepY = ((long)srcH << 16) / dstH;
+                int maxSrcX = srcW - 1;
+                int maxSrcY = srcH - 1;
+
+                for (int dy = 0; dy < dstH; dy++)
+                {
+                    long syFixed = ((long)dy * stepY) + (stepY >> 1) - 32768L;
+                    if (syFixed < 0) syFixed = 0;
+                    int sy0 = (int)(syFixed >> 16);
+                    int fy = (int)(syFixed & 0xFFFF);
+                    if (sy0 >= maxSrcY) { sy0 = maxSrcY; fy = 0; }
+                    int sy1 = sy0 < maxSrcY ? sy0 + 1 : maxSrcY;
+                    int ify = 65536 - fy;
+
+                    byte* row0 = srcBase + (long)sy0 * srcStride;
+                    byte* row1 = srcBase + (long)sy1 * srcStride;
+                    byte* dstRow = dstBase + (long)dy * dstStride;
+
+                    for (int dx = 0; dx < dstW; dx++)
+                    {
+                        long sxFixed = ((long)dx * stepX) + (stepX >> 1) - 32768L;
+                        if (sxFixed < 0) sxFixed = 0;
+                        int sx0 = (int)(sxFixed >> 16);
+                        int fx = (int)(sxFixed & 0xFFFF);
+                        if (sx0 >= maxSrcX) { sx0 = maxSrcX; fx = 0; }
+                        int sx1 = sx0 < maxSrcX ? sx0 + 1 : maxSrcX;
+                        int ifx = 65536 - fx;
+
+                        int off0 = sx0 << 2;
+                        int off1 = sx1 << 2;
+
+                        uint w00 = (uint)(((ulong)ifx * (ulong)ify) >> 16);
+                        uint w10 = (uint)(((ulong)fx * (ulong)ify) >> 16);
+                        uint w01 = (uint)(((ulong)ifx * (ulong)fy) >> 16);
+                        uint w11 = (uint)(((ulong)fx * (ulong)fy) >> 16);
+
+                        byte* pDst = dstRow + (dx << 2);
+                        pDst[0] = (byte)((row0[off0] * w00 + row0[off1] * w10 + row1[off0] * w01 + row1[off1] * w11 + 32768u) >> 16);
+                        pDst[1] = (byte)((row0[off0 + 1] * w00 + row0[off1 + 1] * w10 + row1[off0 + 1] * w01 + row1[off1 + 1] * w11 + 32768u) >> 16);
+                        pDst[2] = (byte)((row0[off0 + 2] * w00 + row0[off1 + 2] * w10 + row1[off0 + 2] * w01 + row1[off1 + 2] * w11 + 32768u) >> 16);
+                        pDst[3] = 255;
+                    }
+                }
+            }
+        }
+
+        // Shares an already-rendered full-resolution BGRA frame directly into a preview slot (copying 1:1
+        // or fast bilinear downscaling) so streaming + preview never double-render in a single engine tick.
+        private unsafe void TryShareStreamedBgraWithPreview(string screenKey, byte[] bgra, int canvasW, int canvasH, long now, ulong sourceSeq, long renderedSceneVersion)
+        {
+            if (bgra == null || canvasW <= 0 || canvasH <= 0) return;
             int pw, ph;
             ComputePreviewTargetSize(canvasW, canvasH, out pw, out ph);
-            if (pw != canvasW || ph != canvasH) return;
+            if (pw > canvasW || ph > canvasH) return;
 
-            int bytes = pw * ph * 4;
-            if (bgra.Length < bytes) return;
+            int srcBytes = canvasW * canvasH * 4;
+            if (bgra.Length < srcBytes) return;
 
+            int dstBytes = pw * ph * 4;
             PreviewSlot slot = GetOrCreatePreviewSlotLocked(screenKey);
-            if (slot.Writing == null || slot.Writing.Length != bytes)
-                slot.Writing = new byte[bytes];
-            Buffer.BlockCopy(bgra, 0, slot.Writing, 0, bytes);
+            if (slot.Writing == null || slot.Writing.Length != dstBytes)
+                slot.Writing = new byte[dstBytes];
+
+            if (pw == canvasW && ph == canvasH)
+            {
+                Buffer.BlockCopy(bgra, 0, slot.Writing, 0, dstBytes);
+            }
+            else
+            {
+                fixed (byte* pSrc = bgra)
+                    DownscaleBgraPtr(pSrc, canvasW * 4, canvasW, canvasH, slot.Writing, pw, ph);
+            }
 
             bool sameVer;
             lock (_lock) { sameVer = Scene(screenKey).Version == renderedSceneVersion; }
             PublishPreviewSlotWriting(slot, pw, ph, now, sourceSeq, clearDirty: sameVer);
         }
 
-        private void TryShareStreamedBitmapWithPreview(string screenKey, Bitmap bmp, int canvasW, int canvasH, long now, IBackgroundSource src, long renderedSceneVersion)
+        private unsafe void TryShareStreamedBitmapWithPreview(string screenKey, Bitmap bmp, int canvasW, int canvasH, long now, IBackgroundSource src, long renderedSceneVersion)
         {
-            if (bmp == null) return;
+            if (bmp == null || canvasW <= 0 || canvasH <= 0) return;
             int pw, ph;
             ComputePreviewTargetSize(canvasW, canvasH, out pw, out ph);
-            if (pw != canvasW || ph != canvasH) return;
+            if (pw > canvasW || ph > canvasH) return;
 
+            int dstBytes = pw * ph * 4;
             PreviewSlot slot = GetOrCreatePreviewSlotLocked(screenKey);
-            BgraFromBitmap(bmp, ref slot.Writing);
+            if (slot.Writing == null || slot.Writing.Length != dstBytes)
+                slot.Writing = new byte[dstBytes];
+
+            PixelFormat lockFmt = bmp.PixelFormat == PixelFormat.Format32bppPArgb
+                ? PixelFormat.Format32bppPArgb
+                : PixelFormat.Format32bppArgb;
+            BitmapData data = bmp.LockBits(new Rectangle(0, 0, canvasW, canvasH), ImageLockMode.ReadOnly, lockFmt);
+            try
+            {
+                DownscaleBgraPtr((byte*)data.Scan0, data.Stride, canvasW, canvasH, slot.Writing, pw, ph);
+            }
+            finally { bmp.UnlockBits(data); }
 
             bool sameVer;
             lock (_lock) { sameVer = Scene(screenKey).Version == renderedSceneVersion; }
@@ -1524,113 +1738,121 @@ namespace LcdFusion
             nextWaitMs = long.MaxValue;
             anyFast = false;
 
-            List<string> keys;
+            _loopVisiblePreviewKeys.Clear();
             bool focused;
             int fpsCap;
             lock (_lock)
             {
                 if (_visiblePreviewKeys.Count == 0) return;
-                keys = new List<string>(_visiblePreviewKeys);
+                for (int i = 0; i < _visiblePreviewKeys.Count; i++)
+                    _loopVisiblePreviewKeys.Add(_visiblePreviewKeys[i]);
                 focused = _focusedPreviewMode;
                 fpsCap = _wallpaperMaxFps;
             }
 
-            double maxEdge = focused ? 768.0 : (keys.Count <= 2 ? 540.0 : 360.0);
-            int baseDynamicInterval = focused ? 33 : 50; // 30 FPS focused, 20 FPS overview
-
-            for (int i = 0; i < keys.Count; i++)
+            try
             {
-                string key = keys[i];
-                if (!GetTarget(key)) continue;
+                double maxEdge = focused ? 768.0 : (_loopVisiblePreviewKeys.Count <= 2 ? 540.0 : 360.0);
+                int baseDynamicInterval = focused ? 33 : 50; // 30 FPS focused, 20 FPS overview
 
-                LcdScene scene;
-                BackgroundKind bg;
-                IBackgroundSource src;
-                bool hasOverlayTick;
-                int interval;
-                lock (_lock)
+                for (int i = 0; i < _loopVisiblePreviewKeys.Count; i++)
                 {
-                    scene = GetSlotOrFallbackLocked(key).Scene;
-                    bg = scene.Background;
-                    src = scene.Source;
-                    hasOverlayTick = scene.HasTimeOrSensorOverlay();
-                    if (bg == BackgroundKind.Gif || bg == BackgroundKind.Wallpaper)
+                    string key = _loopVisiblePreviewKeys[i];
+                    if (!GetTarget(key)) continue;
+
+                    LcdScene scene;
+                    BackgroundKind bg;
+                    IBackgroundSource src;
+                    bool hasOverlayTick;
+                    int interval;
+                    lock (_lock)
                     {
-                        interval = baseDynamicInterval;
-                        if (bg == BackgroundKind.Wallpaper && fpsCap > 0)
-                            interval = Math.Max(interval, 1000 / fpsCap);
-                        anyFast = true;
-                    }
-                    else if (bg == BackgroundKind.Dashboard)
-                    {
-                        if (DashboardRenderer.IsAnimated(scene.DashboardId))
+                        scene = GetSlotOrFallbackLocked(key).Scene;
+                        bg = scene.Background;
+                        src = scene.Source;
+                        hasOverlayTick = scene.HasTimeOrSensorOverlay();
+                        if (bg == BackgroundKind.Wallpaper || (bg == BackgroundKind.Gif && src != null && src.IsAnimated))
                         {
-                            interval = Math.Max(baseDynamicInterval, 66);
+                            interval = baseDynamicInterval;
+                            if (bg == BackgroundKind.Wallpaper && fpsCap > 0)
+                                interval = Math.Max(interval, 1000 / fpsCap);
                             anyFast = true;
                         }
-                        else
+                        else if (bg == BackgroundKind.Dashboard)
                         {
-                            interval = 1000;
-                        }
-                    }
-                    else
-                    {
-                        interval = scene.PreviewIntervalMs();
-                        if (interval <= 200) anyFast = true;
-                    }
-                }
-
-                PreviewSlot slot = GetOrCreatePreviewSlotLocked(key);
-                bool isDirty;
-                long lastRender;
-                ulong lastSrcSeq;
-                lock (_previewLock)
-                {
-                    isDirty = slot.Dirty;
-                    lastRender = slot.LastRenderMs;
-                    lastSrcSeq = slot.LastSourceSeq;
-                }
-
-                bool hasNewFrame = HasNewSourceFrame(src, lastSrcSeq, hasOverlayTick, now, lastRender);
-                if (isDirty || (ShouldRefresh(now, lastRender, interval) && hasNewFrame))
-                {
-                    try
-                    {
-                        int canvasW, canvasH;
-                        CanvasSize(key, out canvasW, out canvasH);
-                        double sc = Math.Min(1.0, Math.Min(maxEdge / Math.Max(1, canvasW), maxEdge / Math.Max(1, canvasH)));
-                        int w = Math.Max(1, (int)Math.Round(canvasW * sc));
-                        int h = Math.Max(1, (int)Math.Round(canvasH * sc));
-
-                        ulong directSeq = lastSrcSeq;
-                        long capturedVer;
-                        if (w == canvasW && h == canvasH && TryAcquireDirectWallpaperBgra(scene, w, h, ref slot.Writing, ref directSeq, out capturedVer))
-                        {
-                            bool sameVer;
-                            lock (_lock) { sameVer = scene.Version == capturedVer; }
-                            PublishPreviewSlotWriting(slot, w, h, now, directSeq, clearDirty: sameVer);
-                            lastRender = now;
-                        }
-                        else
-                        {
-                            using (Bitmap bmp = RenderSceneObject(scene, w, h, out capturedVer))
+                            if (DashboardRenderer.IsAnimated(scene.DashboardId))
                             {
+                                interval = Math.Max(baseDynamicInterval, 66);
+                                anyFast = true;
+                            }
+                            else
+                            {
+                                interval = 1000;
+                            }
+                        }
+                        else
+                        {
+                            interval = scene.PreviewIntervalMs();
+                            if (interval <= 200) anyFast = true;
+                        }
+                    }
+
+                    PreviewSlot slot = GetOrCreatePreviewSlotLocked(key);
+                    bool isDirty;
+                    long lastRender;
+                    ulong lastSrcSeq;
+                    lock (_previewLock)
+                    {
+                        isDirty = slot.Dirty;
+                        lastRender = slot.LastRenderMs;
+                        lastSrcSeq = slot.LastSourceSeq;
+                    }
+
+                    bool hasNewFrame = HasNewSourceFrame(src, lastSrcSeq, hasOverlayTick, now, lastRender);
+                    if (isDirty || (ShouldRefresh(now, lastRender, interval) && hasNewFrame))
+                    {
+                        try
+                        {
+                            int canvasW, canvasH;
+                            CanvasSize(key, out canvasW, out canvasH);
+                            double sc = Math.Min(1.0, Math.Min(maxEdge / Math.Max(1, canvasW), maxEdge / Math.Max(1, canvasH)));
+                            int w = Math.Max(1, (int)Math.Round(canvasW * sc));
+                            int h = Math.Max(1, (int)Math.Round(canvasH * sc));
+
+                            // Triple-buffered slot.Writing holds an older swapped buffer, so always pass directSeq = 0
+                            // to ensure TryCopyDirectBgra writes the current frame instead of skipping on seq match.
+                            ulong directSeq = 0;
+                            long capturedVer;
+                            if (w == canvasW && h == canvasH && TryAcquireDirectWallpaperBgra(scene, w, h, ref slot.Writing, ref directSeq, out capturedVer))
+                            {
+                                bool sameVer;
+                                lock (_lock) { sameVer = scene.Version == capturedVer; }
+                                PublishPreviewSlotWriting(slot, w, h, now, directSeq, clearDirty: sameVer);
+                                lastRender = now;
+                            }
+                            else
+                            {
+                                Bitmap bmp = RenderSceneObject(scene, w, h, ref slot.RenderBitmap, out capturedVer);
                                 BgraFromBitmap(bmp, ref slot.Writing);
                                 bool sameVer;
                                 lock (_lock) { sameVer = scene.Version == capturedVer; }
                                 PublishPreviewSlotWriting(slot, w, h, now, src != null ? src.FrameSequence : 0, clearDirty: sameVer);
+                                lastRender = now;
                             }
-                            lastRender = now;
                         }
+                        catch { }
                     }
-                    catch { }
-                }
 
-                if (interval != int.MaxValue)
-                {
-                    long wait = (lastRender + interval) - _engineClock.ElapsedMilliseconds;
-                    if (wait < nextWaitMs) nextWaitMs = wait;
+                    if (interval != int.MaxValue)
+                    {
+                        long wait = (lastRender + interval) - _engineClock.ElapsedMilliseconds;
+                        if (wait < nextWaitMs) nextWaitMs = wait;
+                    }
                 }
+            }
+            finally
+            {
+                _loopVisiblePreviewKeys.Clear();
             }
         }
 
@@ -1653,11 +1875,9 @@ namespace LcdFusion
                     return;
                 }
 
-                using (Bitmap bmp = RenderSceneObject(scene, w, h, out ver))
-                {
-                    BgraFromBitmap(bmp, ref _previewWriting);
-                    PublishSinglePreviewWriting(w, h, screenKey);
-                }
+                Bitmap bmp = RenderSceneObject(scene, w, h, ref _singlePreviewBitmap, out ver);
+                BgraFromBitmap(bmp, ref _previewWriting);
+                PublishSinglePreviewWriting(w, h, screenKey);
             }
             catch { }
         }
@@ -1671,7 +1891,7 @@ namespace LcdFusion
                 _previewWriting = swap;
                 _previewReadyWidth = w;
                 _previewReadyHeight = h;
-                _previewReadySeq++;
+                _previewReadySeq = Math.Max(_previewReadySeq, _previewReadingSeq) + 1;
             }
             NotifyPreviewFrameReady(screenKey);
         }

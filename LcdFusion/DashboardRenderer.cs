@@ -50,6 +50,12 @@ namespace LcdFusion
             return false;
         }
 
+        public static bool NeedsSecondTick(string dashboardId)
+        {
+            string id = NormalizeId(dashboardId);
+            return id == AnalogChronoId || id == RetroTerminalId || id == AuroraWaveId;
+        }
+
         public static readonly DashboardPresetInfo[] Presets =
         {
             new DashboardPresetInfo { Id = DefaultId,       NameKey = "dash.glacierRing",   DefaultAccentHex = "#5E8BFF" },

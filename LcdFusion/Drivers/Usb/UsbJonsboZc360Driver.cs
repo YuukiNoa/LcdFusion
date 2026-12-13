@@ -35,7 +35,10 @@ namespace LcdFusion.Drivers.Usb
         private bool _initialized;
         private bool _committed;
         private int _brightness = 100;
-        private byte[] _lastFrameHash;
+        private bool _hasLastFrameSig;
+        private ulong _lastFrameSig;
+        private byte[] _rotatedBuf;
+        private byte[] _bgrBuf;
 
         public UsbJonsboZc360Driver(string screenKey, string serialNumber = "", int deviceIndex = 0, Func<IUsbBulkTransport> transportFactory = null)
         {
@@ -117,24 +120,36 @@ namespace LcdFusion.Drivers.Usb
             if (bgra == null || width <= 0 || height <= 0)
                 return new DirectSendResult(false, "Invalid BGRA frame.");
 
+            int bgraLen = width * height * 4;
+            if (bgra.Length < bgraLen)
+                return new DirectSendResult(false, "BGRA buffer too small.");
+
             lock (_sync)
             {
                 try
                 {
-                    int rotW, rotH;
-                    byte[] rotated = PixelEncoders.RotateBgra(bgra, width, height, 270, out rotW, out rotH);
-                    byte[] bgr = PixelEncoders.ToBgr888(rotated, rotW, rotH);
-
-                    // Skip identical frames to keep USB bus free for sibling fans
-                    byte[] quickSig = ComputeQuickSignature(bgr);
-                    if (_committed && ArraysEqual(quickSig, _lastFrameHash))
+                    // Check frame signature on input BGRA BEFORE rotating/converting to skip static frames at near-zero cost.
+                    ulong quickSig = ComputeQuickSignature(bgra, bgraLen);
+                    if (_committed && _hasLastFrameSig && quickSig == _lastFrameSig)
                         return new DirectSendResult(true, DisplayName + " unchanged.");
+
+                    int rotW = height;
+                    int rotH = width;
+                    if (_rotatedBuf == null || _rotatedBuf.Length < bgraLen)
+                        _rotatedBuf = new byte[bgraLen];
+                    PixelEncoders.RotateBgraInto(bgra, width, height, 270, _rotatedBuf);
+
+                    int bgrLen = rotW * rotH * 3;
+                    if (_bgrBuf == null || _bgrBuf.Length < bgrLen)
+                        _bgrBuf = new byte[bgrLen];
+                    PixelEncoders.ToBgr888Into(_rotatedBuf, rotW, rotH, clamp0xFF: false, _bgrBuf, 0);
 
                     lock (BusMutex)
                     {
                         EnsureInitializedLocked();
-                        SendFrameLocked(bgr);
-                        _lastFrameHash = quickSig;
+                        SendFrameLocked(_bgrBuf, bgrLen);
+                        _lastFrameSig = quickSig;
+                        _hasLastFrameSig = true;
                     }
                     return new DirectSendResult(true, DisplayName + " active.");
                 }
@@ -189,7 +204,7 @@ namespace LcdFusion.Drivers.Usb
             dst[offset + 31] = 0xBB;
         }
 
-        private void SendFrameLocked(byte[] bgr)
+        private void SendFrameLocked(byte[] bgr, int bgrLen)
         {
             byte[] batch = _batchBuf;
             int rec = 0;
@@ -204,7 +219,7 @@ namespace LcdFusion.Drivers.Usb
                     WriteRecordHeaderInto(batch, dstOff, (ushort)seq);
 
                     int srcOff = seq * RecordPayloadSize;
-                    int copy = Math.Max(0, Math.Min(RecordPayloadSize, bgr.Length - srcOff));
+                    int copy = Math.Max(0, Math.Min(RecordPayloadSize, bgrLen - srcOff));
                     if (copy > 0)
                         Buffer.BlockCopy(bgr, srcOff, batch, dstOff + RecordHeaderSize, copy);
                     if (copy < RecordPayloadSize)
@@ -223,28 +238,17 @@ namespace LcdFusion.Drivers.Usb
             }
         }
 
-        private static byte[] ComputeQuickSignature(byte[] data)
+        private static ulong ComputeQuickSignature(byte[] data, int length)
         {
             // Dense sampled FNV-1a digest (~4096 sample pairs) to catch small telemetry text edits reliably.
             uint h1 = 2166136261u, h2 = 2166136261u;
-            int step = Math.Max(1, data.Length / 4096);
-            for (int i = 0; i < data.Length; i += step)
+            int step = Math.Max(1, length / 4096);
+            for (int i = 0; i < length; i += step)
             {
                 h1 = (h1 ^ data[i]) * 16777619u;
-                h2 = (h2 ^ data[data.Length - 1 - i]) * 16777619u;
+                h2 = (h2 ^ data[length - 1 - i]) * 16777619u;
             }
-            return new byte[]
-            {
-                (byte)h1, (byte)(h1 >> 8), (byte)(h1 >> 16), (byte)(h1 >> 24),
-                (byte)h2, (byte)(h2 >> 8), (byte)(h2 >> 16), (byte)(h2 >> 24)
-            };
-        }
-
-        private static bool ArraysEqual(byte[] a, byte[] b)
-        {
-            if (a == null || b == null || a.Length != b.Length) return false;
-            for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
-            return true;
+            return ((ulong)h2 << 32) | h1;
         }
 
         public void ScreenOff()
@@ -261,7 +265,8 @@ namespace LcdFusion.Drivers.Usb
         {
             _initialized = false;
             _committed = false;
-            _lastFrameHash = null;
+            _hasLastFrameSig = false;
+            _lastFrameSig = 0;
             if (_usb != null) { try { _usb.Dispose(); } catch { } _usb = null; }
         }
 

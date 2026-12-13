@@ -35,7 +35,7 @@ namespace LcdFusion.Drivers.Common
         public static WinHidTransport Open(ushort vid, ushort pid, int minOutputBytes = 0, string productContains = null, string serialNumber = null)
         {
             HidDevice selected = null;
-            HidDevice fallback = null;
+            bool requireSerial = !string.IsNullOrEmpty(serialNumber);
             foreach (HidDevice dev in DeviceList.Local.GetHidDevices(vid, pid))
             {
                 // HidSharp's GetMaxOutputReportLength includes the 1-byte Report ID prefix.
@@ -48,7 +48,7 @@ namespace LcdFusion.Drivers.Common
                     if (prod.IndexOf(productContains, StringComparison.OrdinalIgnoreCase) < 0)
                         continue;
                 }
-                if (!string.IsNullOrEmpty(serialNumber))
+                if (requireSerial)
                 {
                     string sn = "";
                     try { sn = dev.GetSerialNumber() ?? ""; } catch { }
@@ -57,16 +57,17 @@ namespace LcdFusion.Drivers.Common
                         selected = dev;
                         break;
                     }
-                    if (fallback == null) fallback = dev;
                     continue;
                 }
                 selected = dev;
                 break;
             }
 
-            if (selected == null) selected = fallback;
             if (selected == null)
-                throw new IOException(string.Format("HID device {0:X4}:{1:X4} not found.", vid, pid));
+            {
+                string detail = requireSerial ? string.Format(" (serial '{0}')", serialNumber) : "";
+                throw new IOException(string.Format("HID device {0:X4}:{1:X4}{2} not found.", vid, pid, detail));
+            }
 
             HidStream stream;
             if (!selected.TryOpen(out stream) || stream == null)

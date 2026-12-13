@@ -388,6 +388,7 @@ namespace LcdFusion
                     catch
                     {
                         try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                        if (!File.Exists(fullPath)) return "";
                     }
                 }
                 return blobName;
@@ -423,6 +424,102 @@ namespace LcdFusion
             }
         }
 
+        public static int CleanupOrphanedMediaBlobs()
+        {
+            return CleanupOrphanedMediaBlobsIn(LastPath, ProfilesDir, MediaDir, TimeSpan.FromHours(1));
+        }
+
+        internal static int CleanupOrphanedMediaBlobsIn(string lastSessionPath, string profilesDir, string mediaDir, TimeSpan minAge)
+        {
+            if (string.IsNullOrWhiteSpace(mediaDir) || !Directory.Exists(mediaDir)) return 0;
+            try
+            {
+                string[] mediaFiles = Directory.GetFiles(mediaDir);
+                if (mediaFiles.Length == 0) return 0;
+
+                var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                // Collect referenced blobs from last-session and all saved profiles (+ .bak backups).
+                // If any existing XML fails to parse, abort cleanup conservatively so no live blob is deleted.
+                var xmlCandidates = new List<string>();
+                if (!string.IsNullOrWhiteSpace(lastSessionPath))
+                {
+                    if (File.Exists(lastSessionPath)) xmlCandidates.Add(lastSessionPath);
+                    if (File.Exists(lastSessionPath + ".bak")) xmlCandidates.Add(lastSessionPath + ".bak");
+                }
+                if (!string.IsNullOrWhiteSpace(profilesDir) && Directory.Exists(profilesDir))
+                {
+                    foreach (string f in Directory.GetFiles(profilesDir, "*.xml"))
+                    {
+                        xmlCandidates.Add(f);
+                        if (File.Exists(f + ".bak")) xmlCandidates.Add(f + ".bak");
+                    }
+                }
+
+                lock (IoLock)
+                {
+                    for (int i = 0; i < xmlCandidates.Count; i++)
+                    {
+                        ProfileData data = TryReadXmlSingle<ProfileData>(xmlCandidates[i]);
+                        if (data == null)
+                            return 0;
+                        CollectBlobRefs(data, referenced);
+                    }
+                }
+
+                DateTime cutoffUtc = DateTime.UtcNow - minAge;
+                int deleted = 0;
+                for (int i = 0; i < mediaFiles.Length; i++)
+                {
+                    string file = mediaFiles[i];
+                    string name = Path.GetFileName(file);
+                    if (string.IsNullOrEmpty(name)) continue;
+                    if (referenced.Contains(name)) continue;
+                    try
+                    {
+                        if (File.GetLastWriteTimeUtc(file) <= cutoffUtc)
+                        {
+                            File.Delete(file);
+                            deleted++;
+                        }
+                    }
+                    catch { }
+                }
+
+                if (deleted > 0)
+                    AppLogger.Info("ProfileService", "Cleaned up " + deleted + " orphaned media blob(s).");
+                return deleted;
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("ProfileService", "CleanupOrphanedMediaBlobs failed: " + ex.Message);
+                return 0;
+            }
+        }
+
+        private static void CollectBlobRefs(ProfileData data, HashSet<string> refs)
+        {
+            if (data == null) return;
+            AddSceneBlobRef(data.Valk, refs);
+            AddSceneBlobRef(data.BoWei, refs);
+            AddSceneBlobRef(data.Thermal, refs);
+            if (data.DynamicScreens != null)
+            {
+                for (int i = 0; i < data.DynamicScreens.Count; i++)
+                {
+                    ScreenProfileEntry e = data.DynamicScreens[i];
+                    if (e != null) AddSceneBlobRef(e.Scene, refs);
+                }
+            }
+        }
+
+        private static void AddSceneBlobRef(SceneData scene, HashSet<string> refs)
+        {
+            if (scene == null || string.IsNullOrWhiteSpace(scene.MediaBlobRef)) return;
+            string name = Path.GetFileName(scene.MediaBlobRef);
+            if (!string.IsNullOrEmpty(name)) refs.Add(name);
+        }
+
         public static string[] List()
         {
             try
@@ -454,18 +551,21 @@ namespace LcdFusion
 
         public static bool Delete(string name)
         {
-            try
+            lock (IoLock)
             {
-                string path = Path.Combine(ProfilesDir, Safe(name) + ".xml");
-                if (File.Exists(path)) File.Delete(path);
-                string bak = path + ".bak";
-                if (File.Exists(bak)) File.Delete(bak);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                AppLogger.Warn("ProfileService", "Delete profile failed: " + ex.Message);
-                return false;
+                try
+                {
+                    string path = Path.Combine(ProfilesDir, Safe(name) + ".xml");
+                    if (File.Exists(path)) File.Delete(path);
+                    string bak = path + ".bak";
+                    if (File.Exists(bak)) File.Delete(bak);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn("ProfileService", "Delete profile failed: " + ex.Message);
+                    return false;
+                }
             }
         }
 

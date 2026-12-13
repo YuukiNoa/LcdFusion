@@ -27,6 +27,11 @@ namespace LcdFusion
         private const double ScreenEdgeGap = 6.0;
         private const int GWL_EXSTYLE = -20;
         private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const uint MONITOR_DEFAULTTONEAREST = 2;
+        private const int MDT_EFFECTIVE_DPI = 0;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct NativePoint
@@ -40,6 +45,15 @@ namespace LcdFusion
 
         [DllImport("user32.dll")]
         private static extern bool GetCursorPos(out NativePoint lpPoint);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromPoint(NativePoint pt, uint dwFlags);
+
+        [DllImport("shcore.dll")]
+        private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
         private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
@@ -260,49 +274,84 @@ namespace LcdFusion
             _readyForDismiss = true;
         }
 
-        private void PositionNearCursor()
+        private void GetTargetMonitorDpiScale(out double scaleX, out double scaleY)
         {
-            Matrix fromDevice = Matrix.Identity;
+            scaleX = 1.0;
+            scaleY = 1.0;
+            try
+            {
+                IntPtr hMon = MonitorFromPoint(_anchorPx, MONITOR_DEFAULTTONEAREST);
+                if (hMon != IntPtr.Zero)
+                {
+                    uint dpiX, dpiY;
+                    if (GetDpiForMonitor(hMon, MDT_EFFECTIVE_DPI, out dpiX, out dpiY) == 0 && dpiX > 0 && dpiY > 0)
+                    {
+                        scaleX = dpiX / 96.0;
+                        scaleY = dpiY / 96.0;
+                        return;
+                    }
+                }
+            }
+            catch { }
+
             PresentationSource src = PresentationSource.FromVisual(this);
             if (src != null && src.CompositionTarget != null)
-                fromDevice = src.CompositionTarget.TransformFromDevice;
+            {
+                Matrix toDevice = src.CompositionTarget.TransformToDevice;
+                if (toDevice.M11 > 0) scaleX = toDevice.M11;
+                if (toDevice.M22 > 0) scaleY = toDevice.M22;
+            }
+        }
 
-            Point cursorDip = fromDevice.Transform(new Point(_anchorPx.X, _anchorPx.Y));
+        private void PositionNearCursor()
+        {
+            double scaleX, scaleY;
+            GetTargetMonitorDpiScale(out scaleX, out scaleY);
 
             System.Drawing.Rectangle workPx = System.Windows.Forms.Screen.FromPoint(
                 new System.Drawing.Point(_anchorPx.X, _anchorPx.Y)).WorkingArea;
-            Point workTopLeft = fromDevice.Transform(new Point(workPx.Left, workPx.Top));
-            Point workBottomRight = fromDevice.Transform(new Point(workPx.Right, workPx.Bottom));
 
-            double workLeft = workTopLeft.X;
-            double workTop = workTopLeft.Y;
-            double workRight = workBottomRight.X;
-            double workBottom = workBottomRight.Y;
+            double shadowPxX = ShadowMargin * scaleX;
+            double shadowPxY = ShadowMargin * scaleY;
+            double gapPxX = ScreenEdgeGap * scaleX;
+            double gapPxY = ScreenEdgeGap * scaleY;
 
-            double cardW = Math.Max(0, ActualWidth - 2 * ShadowMargin);
-            double cardH = Math.Max(0, ActualHeight - 2 * ShadowMargin);
+            double cardWPx = Math.Max(0, (ActualWidth - 2 * ShadowMargin) * scaleX);
+            double cardHPx = Math.Max(0, (ActualHeight - 2 * ShadowMargin) * scaleY);
 
-            double cardLeft = (cursorDip.X + cardW <= workRight - ScreenEdgeGap)
-                ? cursorDip.X
-                : cursorDip.X - cardW;
-            if (cardLeft + cardW > workRight - ScreenEdgeGap) cardLeft = workRight - cardW - ScreenEdgeGap;
-            if (cardLeft < workLeft + ScreenEdgeGap) cardLeft = workLeft + ScreenEdgeGap;
+            double workLeft = workPx.Left;
+            double workTop = workPx.Top;
+            double workRight = workPx.Right;
+            double workBottom = workPx.Bottom;
 
-            double cardTop;
-            if (cursorDip.Y >= workBottom)
-                cardTop = workBottom - cardH - ScreenEdgeGap;
-            else if (cursorDip.Y <= workTop)
-                cardTop = workTop + ScreenEdgeGap;
-            else if (cursorDip.Y - cardH >= workTop + ScreenEdgeGap)
-                cardTop = cursorDip.Y - cardH;
+            double cardLeftPx = (_anchorPx.X + cardWPx <= workRight - gapPxX)
+                ? _anchorPx.X
+                : _anchorPx.X - cardWPx;
+            if (cardLeftPx + cardWPx > workRight - gapPxX) cardLeftPx = workRight - cardWPx - gapPxX;
+            if (cardLeftPx < workLeft + gapPxX) cardLeftPx = workLeft + gapPxX;
+
+            double cardTopPx;
+            if (_anchorPx.Y >= workBottom)
+                cardTopPx = workBottom - cardHPx - gapPxY;
+            else if (_anchorPx.Y <= workTop)
+                cardTopPx = workTop + gapPxY;
+            else if (_anchorPx.Y - cardHPx >= workTop + gapPxY)
+                cardTopPx = _anchorPx.Y - cardHPx;
             else
-                cardTop = cursorDip.Y;
+                cardTopPx = _anchorPx.Y;
 
-            if (cardTop + cardH > workBottom - ScreenEdgeGap) cardTop = workBottom - cardH - ScreenEdgeGap;
-            if (cardTop < workTop + ScreenEdgeGap) cardTop = workTop + ScreenEdgeGap;
+            if (cardTopPx + cardHPx > workBottom - gapPxY) cardTopPx = workBottom - cardHPx - gapPxY;
+            if (cardTopPx < workTop + gapPxY) cardTopPx = workTop + gapPxY;
 
-            Left = Math.Round(cardLeft - ShadowMargin);
-            Top = Math.Round(cardTop - ShadowMargin);
+            int winLeftPx = (int)Math.Round(cardLeftPx - shadowPxX);
+            int winTopPx = (int)Math.Round(cardTopPx - shadowPxY);
+
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero && SetWindowPos(hwnd, IntPtr.Zero, winLeftPx, winTopPx, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
+                return;
+
+            Left = Math.Round(winLeftPx / scaleX);
+            Top = Math.Round(winTopPx / scaleY);
         }
 
         private void OnDeactivated(object sender, EventArgs e)

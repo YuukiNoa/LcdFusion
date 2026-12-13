@@ -11,7 +11,7 @@ namespace LcdFusion.Drivers.Serial
     /// Clean-room driver for Hongtai / Jungle Leopard (33C3:7788) and MAJESTY / TZMRIT 9.16" (33C3:7792).
     /// 2,000,000 baud (2 Mbaud), framed 55 AA <len_u16le> <cmd> <data> <sum_u16le>, JPEG <= 80 KB (cmd 0x11), 1.0s keepalive.
     /// </summary>
-    internal sealed class SerialHongtaiDriver : SerialPanelBase, IDynamicPanelDriver
+    internal sealed class SerialHongtaiDriver : SerialPanelBase, IRefreshableDriver, IDynamicPanelDriver
     {
         public event Action PanelChanged;
         public const ushort VendorId = 0x33C3;
@@ -26,8 +26,8 @@ namespace LcdFusion.Drivers.Serial
         private static readonly Regex HeightRegex = new Regex("\"height\"\\s*:\\s*(\\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private readonly bool _isMajesty;
-        private readonly KeepaliveScheduler _keepalive;
-        private byte[] _lastPictureFrame;
+        private byte[] _pictureBuf;
+        private int _lastPictureLen;
 
         public SerialHongtaiDriver(string screenKey, string portName, string serialNumber, bool isMajesty, int width = 462, int height = 1920, Func<ISerialTransport> transportFactory = null)
             : base(screenKey, "serial-hongtai", (isMajesty ? "MAJESTY 9.16\"" : "Hongtai LCD") + " (" + portName + ")", portName, serialNumber, width, height,
@@ -42,8 +42,9 @@ namespace LcdFusion.Drivers.Serial
                 }, transportFactory)
         {
             _isMajesty = isMajesty;
-            _keepalive = new KeepaliveScheduler("HongtaiKeepalive", 1000, ResendLastFrame);
         }
+
+        public int RefreshIntervalMs { get { return 1000; } }
 
         protected override int BaudRate { get { return 2000000; } }
         protected override bool UseRtsCts { get { return false; } }
@@ -143,30 +144,72 @@ namespace LcdFusion.Drivers.Serial
             port.Write(cmd, 0, cmd.Length);
         }
 
+        private int BuildPictureFrameInto(byte[] jpeg)
+        {
+            if (jpeg == null || jpeg.Length == 0 || jpeg.Length > MaxJpegBytes)
+                throw new ArgumentException("Hongtai JPEG payload must be 1.." + MaxJpegBytes + " bytes.", "jpeg");
+            int payloadLen = 4 + jpeg.Length;
+            int headerAndBodyLen = 5 + payloadLen;
+            int totalLen = headerAndBodyLen + 2 + PictureTrailer.Length;
+            if (_pictureBuf == null || _pictureBuf.Length < totalLen)
+                _pictureBuf = new byte[totalLen];
+
+            byte[] packet = _pictureBuf;
+            packet[0] = 0x55;
+            packet[1] = 0xAA;
+            int lenField = 1 + payloadLen;
+            packet[2] = (byte)(lenField & 0xFF);
+            packet[3] = (byte)((lenField >> 8) & 0xFF);
+            packet[4] = 0x11;
+            packet[5] = (byte)(jpeg.Length & 0xFF);
+            packet[6] = (byte)((jpeg.Length >> 8) & 0xFF);
+            packet[7] = (byte)((jpeg.Length >> 16) & 0xFF);
+            packet[8] = (byte)((jpeg.Length >> 24) & 0xFF);
+            Buffer.BlockCopy(jpeg, 0, packet, 9, jpeg.Length);
+
+            int sum = 0;
+            for (int i = 0; i < headerAndBodyLen; i++) sum += packet[i];
+
+            packet[headerAndBodyLen] = (byte)(sum & 0xFF);
+            packet[headerAndBodyLen + 1] = (byte)((sum >> 8) & 0xFF);
+            Buffer.BlockCopy(PictureTrailer, 0, packet, headerAndBodyLen + 2, PictureTrailer.Length);
+            return totalLen;
+        }
+
         protected override void OnSendRegion(ISerialTransport port, byte[] bgra, int width, int height, Rectangle region)
         {
             byte[] jpeg = ImageEncoders.EncodeJpeg(bgra, width, height, MaxJpegBytes, 90);
-            byte[] pkt = BuildPictureFrame(jpeg);
-            port.Write(pkt, 0, pkt.Length);
-            _lastPictureFrame = pkt;
-            _keepalive.Touch();
-            _keepalive.Start();
+            int pktLen = BuildPictureFrameInto(jpeg);
+            port.Write(_pictureBuf, 0, pktLen);
+            _lastPictureLen = pktLen;
         }
 
-        private void ResendLastFrame()
+        public DirectSendResult RefreshCurrentFrame()
         {
+            if (Disposed) return new DirectSendResult(false, "Driver disposed.");
             lock (Sync)
             {
-                if (Disposed || Port == null || !Port.IsOpen || _lastPictureFrame == null) return;
-                try { Port.Write(_lastPictureFrame, 0, _lastPictureFrame.Length); } catch { }
+                if (Disposed || _pictureBuf == null || _lastPictureLen <= 0)
+                    return new DirectSendResult(true, DisplayName + " idle.");
+                try
+                {
+                    EnsureOpenLocked();
+                    Port.Write(_pictureBuf, 0, _lastPictureLen);
+                    return new DirectSendResult(true, DisplayName + " active.");
+                }
+                catch (Exception ex)
+                {
+                    ResetLocked();
+                    return new DirectSendResult(false, ex.Message);
+                }
             }
         }
 
         public override void Stop()
         {
-            _keepalive.Stop();
             lock (Sync)
             {
+                _lastPictureLen = 0;
                 if (Port != null && Port.IsOpen && Initialized)
                 {
                     try
@@ -183,7 +226,6 @@ namespace LcdFusion.Drivers.Serial
         public override void Dispose()
         {
             base.Dispose();
-            _keepalive.Dispose();
         }
     }
 

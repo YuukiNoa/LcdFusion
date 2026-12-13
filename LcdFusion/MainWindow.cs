@@ -88,15 +88,32 @@ namespace LcdFusion
         private long _lastStatusRefreshMs = -10000;
         private readonly Stopwatch _uiClock = Stopwatch.StartNew();
         private readonly DispatcherTimer _statusTimer;
+        private readonly DispatcherTimer _deviceChangeDebounce;
         private readonly DispatcherTimer _autoSaveTimer;
 
-        // Throttled off-UI-thread brightness writes
+        // Throttled single-flight off-UI-thread brightness writes (preserves latest value per screen)
         private readonly DispatcherTimer _brightnessTimer;
         private readonly Dictionary<string, int> _pendingBrightness =
             new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private readonly object _brightnessQueueLock = new object();
+        private readonly Dictionary<string, int> _queuedBrightnessWrites =
+            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private bool _brightnessWorkerRunning;
+        private readonly ManualResetEventSlim _brightnessWorkerIdle = new ManualResetEventSlim(true);
 
-        // Serialized power toggle queue (prevents UI freeze on hardware Stop() while preserving order)
-        private readonly object _powerIoLock = new object();
+        // Single-flight power toggle queue (prevents UI freeze and guarantees latest state per screen)
+        private readonly object _powerQueueLock = new object();
+        private readonly Dictionary<string, bool> _queuedPowerToggles =
+            new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        private bool _powerWorkerRunning;
+        private readonly ManualResetEventSlim _powerWorkerIdle = new ManualResetEventSlim(true);
+
+        // Serializes off-UI-thread engine runtime configuration updates
+        private readonly object _engineConfigLock = new object();
+        private readonly CancellationTokenSource _lifecycleCts = new CancellationTokenSource();
+        private Task _startupInitTask;
+        private bool _pawnIoInstalled;
+        private string _pawnIoVersion = "";
 
         // Split & serialized single-flight auto-save state
         private bool _profileDirty;
@@ -169,6 +186,13 @@ namespace LcdFusion
                 FlushPendingBrightnessAsync();
             };
 
+            _deviceChangeDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
+            _deviceChangeDebounce.Tick += delegate
+            {
+                _deviceChangeDebounce.Stop();
+                if (!_disposed) RefreshStatus();
+            };
+
             _statusTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
             _statusTimer.Tick += OnStatusTimerTick;
             _statusTimer.Start();
@@ -195,29 +219,52 @@ namespace LcdFusion
         private void StartBackgroundInitialization()
         {
             AppSettings initSettings = _settings.DeepCloneForSave();
-            Task.Run(delegate
+            CancellationToken ct = _lifecycleCts.Token;
+            _startupInitTask = Task.Run(delegate
             {
                 List<GpuAdapterInfo> gpus = null;
                 bool autoStart = false;
+                bool pawnIoInstalled = false;
+                string pawnIoVersion = "";
                 bool firstLaunchNoProfile = false;
 
+                if (_disposed || ct.IsCancellationRequested) return;
                 try { gpus = GpuCatalog.EnumerateGpus(); }
                 catch { gpus = new List<GpuAdapterInfo>(); }
 
+                if (_disposed || ct.IsCancellationRequested) return;
                 try { autoStart = AutoStartService.IsEnabled(); }
                 catch { autoStart = false; }
 
-                if (_disposed) return;
+                if (_disposed || ct.IsCancellationRequested) return;
+                try
+                {
+                    pawnIoInstalled = PawnIoInstallerService.IsInstalled();
+                    pawnIoVersion = pawnIoInstalled ? PawnIoInstallerService.GetInstalledVersionString() : "";
+                }
+                catch { pawnIoInstalled = false; pawnIoVersion = ""; }
 
-                try { _engine.SetWallpaperGpu(initSettings.WallpaperGpu, gpus); } catch { }
+                if (_disposed || ct.IsCancellationRequested) return;
 
-                if (_disposed) return;
+                try
+                {
+                    lock (_engineConfigLock)
+                    {
+                        if (_disposed || ct.IsCancellationRequested) return;
+                        _engine.SetWallpaperGpu(initSettings.WallpaperGpu, gpus);
+                    }
+                }
+                catch { }
+
+                if (_disposed || ct.IsCancellationRequested) return;
 
                 try
                 {
                     ProfileData startupProfile = ProfileService.LoadLast();
                     if (startupProfile == null && !string.IsNullOrEmpty(initSettings.LastProfile))
                         startupProfile = ProfileService.Load(initSettings.LastProfile);
+
+                    if (_disposed || ct.IsCancellationRequested) return;
 
                     bool autoStream = startupProfile == null || startupProfile.Streaming;
                     if (startupProfile != null)
@@ -235,7 +282,7 @@ namespace LcdFusion
                     }
 
                     _startupProfileLoaded = true;
-                    if (!_disposed)
+                    if (!_disposed && !ct.IsCancellationRequested)
                     {
                         if (autoStream) _engine.StartStreaming();
                         else _engine.Start();
@@ -245,10 +292,10 @@ namespace LcdFusion
                 {
                     AppLogger.Error("Startup", "Background profile startup failed", ex);
                     _startupProfileLoaded = true;
-                    if (!_disposed) _engine.StartStreaming();
+                    if (!_disposed && !ct.IsCancellationRequested) _engine.StartStreaming();
                 }
 
-                if (_disposed || Dispatcher.HasShutdownStarted) return;
+                if (_disposed || ct.IsCancellationRequested || Dispatcher.HasShutdownStarted) return;
                 try
                 {
                     Dispatcher.BeginInvoke(new Action(delegate
@@ -256,6 +303,8 @@ namespace LcdFusion
                         if (_disposed) return;
                         _availableGpus = gpus ?? new List<GpuAdapterInfo>();
                         _autoStart = autoStart;
+                        _pawnIoInstalled = pawnIoInstalled;
+                        _pawnIoVersion = pawnIoVersion;
                         if (firstLaunchNoProfile)
                             _isFirstLaunchNoProfile = true;
                         if (_settingsWindow != null)
@@ -264,6 +313,16 @@ namespace LcdFusion
                     }));
                 }
                 catch { }
+
+                // Low-priority background orphan media blob cleanup after startup settles.
+                if (!_disposed && !ct.IsCancellationRequested)
+                {
+                    Task.Run(delegate
+                    {
+                        if (_disposed || ct.IsCancellationRequested) return;
+                        try { ProfileService.CleanupOrphanedMediaBlobs(); } catch { }
+                    });
+                }
             });
         }
 
@@ -637,6 +696,7 @@ namespace LcdFusion
             }
 
             _settingsDrawer.Bind(BuildSettingsSnapshot());
+            RefreshPawnIoStatusAsync();
 
             var outer = new Grid();
             outer.SetResourceReference(Panel.BackgroundProperty, "Bg");
@@ -736,29 +796,99 @@ namespace LcdFusion
 
             SyncEnginePreviewTargets();
 
-            // Run driver Stop()/ScreenOff()/SetTarget off the UI thread so USB/HID teardown never freezes UI or tray.
-            string capturedKey = screenKey;
-            bool capturedNext = nextOn;
-            ThreadPool.QueueUserWorkItem(delegate
+            // Enqueue into a single-flight coalescing worker so rapid clicks preserve the latest state
+            // per screen in strict order without blocking the UI thread.
+            bool startWorker = false;
+            lock (_powerQueueLock)
             {
-                lock (_powerIoLock)
+                _queuedPowerToggles[screenKey] = nextOn;
+                if (!_powerWorkerRunning)
                 {
-                    if (_disposed) return;
-                    try { _engine.SetTarget(capturedKey, capturedNext); } catch { }
+                    _powerWorkerRunning = true;
+                    _powerWorkerIdle.Reset();
+                    startWorker = true;
                 }
-                if (_disposed || Dispatcher.HasShutdownStarted) return;
-                try
-                {
-                    Dispatcher.BeginInvoke(new Action(delegate
-                    {
-                        if (_disposed) return;
-                        ScheduleAutoSave(profileDirty: true, settingsDirty: false);
-                        if (capturedNext) SchedulePreviewPump();
-                    }));
-                }
-                catch { }
-            });
+            }
+            if (startWorker)
+            {
+                Task.Run(RunSerializedPowerWorker);
+            }
             return nextOn;
+        }
+
+        private void RunSerializedPowerWorker()
+        {
+            try
+            {
+                while (true)
+                {
+                    List<KeyValuePair<string, bool>> batch;
+                    lock (_powerQueueLock)
+                    {
+                        if (_queuedPowerToggles.Count == 0)
+                        {
+                            _powerWorkerRunning = false;
+                            _powerWorkerIdle.Set();
+                            return;
+                        }
+                        batch = new List<KeyValuePair<string, bool>>(_queuedPowerToggles);
+                        _queuedPowerToggles.Clear();
+                    }
+
+                    bool anyTurnedOn = false;
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        if (_disposed) break;
+                        try { _engine.SetTarget(batch[i].Key, batch[i].Value); } catch { }
+                        if (batch[i].Value) anyTurnedOn = true;
+                    }
+
+                    if (!_disposed && !Dispatcher.HasShutdownStarted)
+                    {
+                        bool pump = anyTurnedOn;
+                        try
+                        {
+                            Dispatcher.BeginInvoke(new Action(delegate
+                            {
+                                if (_disposed) return;
+                                ScheduleAutoSave(profileDirty: true, settingsDirty: false);
+                                if (pump) SchedulePreviewPump();
+                            }));
+                        }
+                        catch { }
+                    }
+                }
+            }
+            finally
+            {
+                lock (_powerQueueLock)
+                {
+                    _powerWorkerRunning = false;
+                    _powerWorkerIdle.Set();
+                }
+            }
+        }
+
+        private void DrainPendingPowerTogglesSync()
+        {
+            // Wait briefly for any in-flight worker turn to finish, then apply any remaining queued items synchronously.
+            try { _powerWorkerIdle.Wait(1500); } catch { }
+            List<KeyValuePair<string, bool>> remaining = null;
+            lock (_powerQueueLock)
+            {
+                if (_queuedPowerToggles.Count > 0)
+                {
+                    remaining = new List<KeyValuePair<string, bool>>(_queuedPowerToggles);
+                    _queuedPowerToggles.Clear();
+                }
+            }
+            if (remaining != null)
+            {
+                for (int i = 0; i < remaining.Count; i++)
+                {
+                    try { _engine.SetTarget(remaining[i].Key, remaining[i].Value); } catch { }
+                }
+            }
         }
 
         private void OnRotateScreen(string screenKey)
@@ -824,17 +954,88 @@ namespace LcdFusion
         private void FlushPendingBrightnessAsync()
         {
             if (_pendingBrightness.Count == 0) return;
-            var batch = new List<KeyValuePair<string, int>>(_pendingBrightness);
-            _pendingBrightness.Clear();
-
-            ThreadPool.QueueUserWorkItem(delegate
+            bool startWorker = false;
+            lock (_brightnessQueueLock)
             {
-                if (_disposed) return;
-                for (int i = 0; i < batch.Count; i++)
+                foreach (KeyValuePair<string, int> kv in _pendingBrightness)
+                    _queuedBrightnessWrites[kv.Key] = kv.Value;
+                _pendingBrightness.Clear();
+                if (!_brightnessWorkerRunning)
                 {
-                    ApplyBrightnessToHardware(batch[i].Key, batch[i].Value);
+                    _brightnessWorkerRunning = true;
+                    _brightnessWorkerIdle.Reset();
+                    startWorker = true;
                 }
-            });
+            }
+
+            if (startWorker)
+            {
+                Task.Run(RunSerializedBrightnessWorker);
+            }
+        }
+
+        private void RunSerializedBrightnessWorker()
+        {
+            try
+            {
+                while (true)
+                {
+                    List<KeyValuePair<string, int>> batch;
+                    lock (_brightnessQueueLock)
+                    {
+                        if (_queuedBrightnessWrites.Count == 0)
+                        {
+                            _brightnessWorkerRunning = false;
+                            _brightnessWorkerIdle.Set();
+                            return;
+                        }
+                        batch = new List<KeyValuePair<string, int>>(_queuedBrightnessWrites);
+                        _queuedBrightnessWrites.Clear();
+                    }
+
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        if (_disposed) break;
+                        ApplyBrightnessToHardware(batch[i].Key, batch[i].Value);
+                    }
+                }
+            }
+            finally
+            {
+                lock (_brightnessQueueLock)
+                {
+                    _brightnessWorkerRunning = false;
+                    _brightnessWorkerIdle.Set();
+                }
+            }
+        }
+
+        private void DrainPendingBrightnessSync()
+        {
+            if (_pendingBrightness.Count > 0)
+            {
+                lock (_brightnessQueueLock)
+                {
+                    foreach (KeyValuePair<string, int> kv in _pendingBrightness)
+                        _queuedBrightnessWrites[kv.Key] = kv.Value;
+                    _pendingBrightness.Clear();
+                }
+            }
+            try { _brightnessWorkerIdle.Wait(1000); } catch { }
+            List<KeyValuePair<string, int>> remaining = null;
+            lock (_brightnessQueueLock)
+            {
+                if (_queuedBrightnessWrites.Count > 0)
+                {
+                    remaining = new List<KeyValuePair<string, int>>(_queuedBrightnessWrites);
+                    _queuedBrightnessWrites.Clear();
+                }
+            }
+            if (remaining != null)
+            {
+                for (int i = 0; i < remaining.Count; i++)
+                    ApplyBrightnessToHardware(remaining[i].Key, remaining[i].Value);
+            }
         }
 
         private void ApplyBrightnessToHardware(string screenKey, int percent)
@@ -914,10 +1115,42 @@ namespace LcdFusion
                 ResolvedAssetsDir = _engine.ResolvedWallpaperAssetsDir(),
                 HasValkyrie = hasValk,
                 ValkyriePanelMode = _settings.ValkyriePanel ?? "auto",
-                PawnIoInstalled = PawnIoInstallerService.IsInstalled(),
-                PawnIoVersion = PawnIoInstallerService.GetInstalledVersionString(),
+                PawnIoInstalled = _pawnIoInstalled,
+                PawnIoVersion = _pawnIoVersion,
                 PawnIoInstalling = PawnIoInstallerService.IsInstalling
             };
+        }
+
+        private void RefreshPawnIoStatusAsync()
+        {
+            CancellationToken ct = _lifecycleCts.Token;
+            Task.Run(delegate
+            {
+                if (_disposed || ct.IsCancellationRequested) return;
+                bool installed = false;
+                string ver = "";
+                try
+                {
+                    installed = PawnIoInstallerService.IsInstalled();
+                    ver = installed ? PawnIoInstallerService.GetInstalledVersionString() : "";
+                }
+                catch { installed = false; ver = ""; }
+
+                if (_disposed || ct.IsCancellationRequested || Dispatcher.HasShutdownStarted) return;
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (_disposed) return;
+                        bool changed = _pawnIoInstalled != installed || !string.Equals(_pawnIoVersion, ver, StringComparison.Ordinal);
+                        _pawnIoInstalled = installed;
+                        _pawnIoVersion = ver;
+                        if (changed && _settingsWindow != null)
+                            _settingsDrawer.Bind(BuildSettingsSnapshot());
+                    }));
+                }
+                catch { }
+            });
         }
 
         private bool _pawnIoCheckedOnStartup;
@@ -929,11 +1162,20 @@ namespace LcdFusion
                 if (_pawnIoCheckedOnStartup) return;
                 _pawnIoCheckedOnStartup = true;
                 if (_settings.PawnIoPromptDismissed) return;
-                if (PawnIoInstallerService.IsInstalled()) return;
 
-                await Task.Delay(600);
-                if (_disposed || Dispatcher.HasShutdownStarted || !IsVisible || WindowState == WindowState.Minimized) return;
-                if (PawnIoInstallerService.IsInstalled()) return;
+                CancellationToken ct = _lifecycleCts.Token;
+                bool installed = await Task.Run(() => PawnIoInstallerService.IsInstalled(), ct);
+                if (_disposed || ct.IsCancellationRequested) return;
+                _pawnIoInstalled = installed;
+                if (installed) return;
+
+                await Task.Delay(600, ct);
+                if (_disposed || ct.IsCancellationRequested || Dispatcher.HasShutdownStarted || !IsVisible || WindowState == WindowState.Minimized) return;
+
+                installed = await Task.Run(() => PawnIoInstallerService.IsInstalled(), ct);
+                if (_disposed || ct.IsCancellationRequested) return;
+                _pawnIoInstalled = installed;
+                if (installed) return;
 
                 MessageBoxResult res = MessageBox.Show(
                     this,
@@ -953,6 +1195,7 @@ namespace LcdFusion
                     ScheduleAutoSave(profileDirty: false, settingsDirty: true);
                 }
             }
+            catch (OperationCanceledException) { }
             catch (Exception ex)
             {
                 AppLogger.Error("UI", "OnMainWindowLoaded failed", ex);
@@ -980,6 +1223,16 @@ namespace LcdFusion
 
             PawnIoInstallResult result = await task;
             if (_disposed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+
+            try
+            {
+                bool installed = await Task.Run(() => PawnIoInstallerService.IsInstalled());
+                string ver = installed ? await Task.Run(() => PawnIoInstallerService.GetInstalledVersionString()) : "";
+                if (_disposed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+                _pawnIoInstalled = installed;
+                _pawnIoVersion = ver;
+            }
+            catch { }
 
             if (_settingsWindow != null) _settingsDrawer.Bind(BuildSettingsSnapshot());
 
@@ -1058,39 +1311,83 @@ namespace LcdFusion
         {
             _screenOffBehavior = mode;
             _settings.ScreenOffBehavior = ContentEngine.ScreenOffBehaviorToSetting(mode);
-            _engine.SetScreenOffBehavior(mode);
             ScheduleAutoSave(profileDirty: false, settingsDirty: true);
+            Task.Run(delegate
+            {
+                lock (_engineConfigLock)
+                {
+                    if (_disposed) return;
+                    try { _engine.SetScreenOffBehavior(mode); } catch { }
+                }
+            });
         }
 
         private void OnGpuSelected(string gpuKey)
         {
-            _settings.WallpaperGpu = GpuCatalog.NormalizeKey(gpuKey);
-            _engine.SetWallpaperGpu(_settings.WallpaperGpu, _availableGpus);
+            string normalized = GpuCatalog.NormalizeKey(gpuKey);
+            _settings.WallpaperGpu = normalized;
+            List<GpuAdapterInfo> gpusSnap = _availableGpus != null ? new List<GpuAdapterInfo>(_availableGpus) : new List<GpuAdapterInfo>();
             ScheduleAutoSave(profileDirty: false, settingsDirty: true);
+            Task.Run(delegate
+            {
+                lock (_engineConfigLock)
+                {
+                    if (_disposed) return;
+                    try { _engine.SetWallpaperGpu(normalized, gpusSnap); } catch { }
+                }
+            });
         }
 
         private void OnMaxFpsChanged(int fps)
         {
             _wallpaperMaxFps = ContentEngine.NormalizeWallpaperMaxFps(fps);
             _settings.WallpaperMaxFps = _wallpaperMaxFps;
-            _engine.SetWallpaperPerformance(_wallpaperMaxFps, _wallpaperRenderScale);
+            int targetFps = _wallpaperMaxFps;
+            int targetScale = _wallpaperRenderScale;
             ScheduleAutoSave(profileDirty: false, settingsDirty: true);
+            Task.Run(delegate
+            {
+                lock (_engineConfigLock)
+                {
+                    if (_disposed) return;
+                    try { _engine.SetWallpaperPerformance(targetFps, targetScale); } catch { }
+                }
+            });
         }
 
         private void OnRenderScaleChanged(int scalePct)
         {
             _wallpaperRenderScale = ContentEngine.NormalizeWallpaperRenderScale(scalePct);
             _settings.WallpaperRenderScale = _wallpaperRenderScale;
-            _engine.SetWallpaperPerformance(_wallpaperMaxFps, _wallpaperRenderScale);
+            int targetFps = _wallpaperMaxFps;
+            int targetScale = _wallpaperRenderScale;
             ScheduleAutoSave(profileDirty: false, settingsDirty: true);
+            Task.Run(delegate
+            {
+                lock (_engineConfigLock)
+                {
+                    if (_disposed) return;
+                    try { _engine.SetWallpaperPerformance(targetFps, targetScale); } catch { }
+                }
+            });
         }
 
         private void OnWallpaperPathsChanged(string rendererPath, string assetsDir)
         {
-            _settings.WallpaperRendererPath = rendererPath ?? "";
-            _settings.WallpaperAssetsDir = assetsDir ?? "";
-            _engine.ConfigureWallpaper(_settings.WallpaperRendererPath, _settings.WallpaperAssetsDir);
+            string rPath = rendererPath ?? "";
+            string aDir = assetsDir ?? "";
+            _settings.WallpaperRendererPath = rPath;
+            _settings.WallpaperAssetsDir = aDir;
+            if (_editDrawer != null) _editDrawer.InvalidateWallpaperCatalog();
             ScheduleAutoSave(profileDirty: false, settingsDirty: true);
+            Task.Run(delegate
+            {
+                lock (_engineConfigLock)
+                {
+                    if (_disposed) return;
+                    try { _engine.ConfigureWallpaper(rPath, aDir); } catch { }
+                }
+            });
         }
 
         private void OnValkyriePanelChanged(string panelMode)
@@ -1539,8 +1836,11 @@ namespace LcdFusion
         private void OnStatusTimerTick(object sender, EventArgs e)
         {
             UpdatePreviewVisibility();
-            if (!IsVisible || WindowState == WindowState.Minimized || _windowOccluded) return;
-            if (_uiClock.ElapsedMilliseconds - _lastStatusRefreshMs < 3000) return;
+            // Decouple preview pausing from hardware hot-plug / tray state sync:
+            // when minimized/occluded, keep a slow fallback device sync (10s) alongside instant WM_DEVICECHANGE.
+            bool backgroundMode = !IsVisible || WindowState == WindowState.Minimized || _windowOccluded;
+            long minIntervalMs = backgroundMode ? 10000 : 3000;
+            if (_uiClock.ElapsedMilliseconds - _lastStatusRefreshMs < minIntervalMs) return;
             RefreshStatus();
         }
 
@@ -1615,7 +1915,6 @@ namespace LcdFusion
                 UpdatePreviewVisibility();
                 return;
             }
-            _statusTimer.Stop();
             _windowOccluded = true;
             SetPreviewRendering(false);
             Hide();
@@ -1636,7 +1935,7 @@ namespace LcdFusion
             Show();
             WindowState = WindowState.Normal;
             Activate();
-            _statusTimer.Start();
+            if (!_statusTimer.IsEnabled) _statusTimer.Start();
             UpdatePreviewVisibility();
             RefreshStatus();
         }
@@ -1673,7 +1972,7 @@ namespace LcdFusion
                 WindowStartupLocation = WindowStartupLocation.CenterOwner,
                 Owner = this,
                 FontFamily = new FontFamily("Segoe UI"),
-                Icon = BuildWindowIcon()
+                Icon = Icon ?? BuildWindowIcon()
             };
             if (Application.Current == null || Application.Current.Resources.MergedDictionaries.Count == 0)
                 dlg.Resources.MergedDictionaries.Add(Theme.Shared);
@@ -1783,6 +2082,10 @@ namespace LcdFusion
 
         private static readonly Guid GuidConsoleDisplayState = new Guid("6FE69556-704A-47A0-8F24-C28D936FDA47");
         private const int WM_POWERBROADCAST = 0x0218;
+        private const int WM_DEVICECHANGE = 0x0219;
+        private const int DBT_DEVNODES_CHANGED = 0x0007;
+        private const int DBT_DEVICEARRIVAL = 0x8000;
+        private const int DBT_DEVICEREMOVECOMPLETE = 0x8004;
         private const int PBT_APMSUSPEND = 0x0004;
         private const int PBT_APMRESUMESUSPEND = 0x0007;
         private const int PBT_POWERSETTINGCHANGE = 0x8013;
@@ -1831,6 +2134,20 @@ namespace LcdFusion
                 return IntPtr.Zero;
             }
 
+            if (msg == WM_DEVICECHANGE)
+            {
+                int wp = unchecked((int)wParam.ToInt64());
+                if (wp == DBT_DEVNODES_CHANGED || wp == DBT_DEVICEARRIVAL || wp == DBT_DEVICEREMOVECOMPLETE)
+                {
+                    if (!_disposed)
+                    {
+                        _deviceChangeDebounce.Stop();
+                        _deviceChangeDebounce.Start();
+                    }
+                }
+                return IntPtr.Zero;
+            }
+
             if (msg == WM_POWERBROADCAST)
             {
                 int wp = unchecked((int)wParam.ToInt64());
@@ -1859,6 +2176,11 @@ namespace LcdFusion
                 {
                     AppLogger.Info("Power", "PBT_APMRESUMESUSPEND");
                     _engine.SetDisplayOff(false);
+                    if (!_disposed)
+                    {
+                        _deviceChangeDebounce.Stop();
+                        _deviceChangeDebounce.Start();
+                    }
                 }
             }
             return IntPtr.Zero;
@@ -1910,7 +2232,6 @@ namespace LcdFusion
 
         protected override void OnClosed(EventArgs e)
         {
-            _disposed = true;
             _previewActive = false;
             _engine.PreviewFrameReady -= OnEnginePreviewFrameReady;
 
@@ -1921,14 +2242,21 @@ namespace LcdFusion
             }
             _autoSaveTimer.Stop();
             _brightnessTimer.Stop();
+            _deviceChangeDebounce.Stop();
             _statusTimer.Stop();
 
-            // Flush any pending brightness writes before teardown.
-            if (_pendingBrightness.Count > 0)
+            // Drain latest queued power toggles & brightness writes before capturing final profile state.
+            DrainPendingPowerTogglesSync();
+            DrainPendingBrightnessSync();
+
+            _disposed = true;
+            try { _lifecycleCts.Cancel(); } catch { }
+
+            // Serialize startup initialization with shutdown so _engine.Apply/Start never race _engine.Shutdown().
+            Task initTask = _startupInitTask;
+            if (initTask != null && !initTask.IsCompleted)
             {
-                foreach (KeyValuePair<string, int> kv in _pendingBrightness)
-                    ApplyBrightnessToHardware(kv.Key, kv.Value);
-                _pendingBrightness.Clear();
+                try { initTask.Wait(1500); } catch { }
             }
 
             FlushAutoSaveSync();

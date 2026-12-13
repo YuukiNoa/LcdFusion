@@ -23,6 +23,10 @@ namespace LcdFusion.Drivers.Hid
         private readonly bool _isKrakenZ;
         private readonly Func<IHidTransport> _hidFactory;
         private readonly Func<IUsbBulkTransport> _bulkFactory;
+        private readonly byte[] _hidTxBuf = new byte[HidReportSize];
+        private readonly byte[] _hidRxBuf = new byte[HidReportSize];
+        private readonly byte[] _bulkHdrBuf = new byte[20];
+        private byte[] _rgbaBuf;
         private IHidTransport _hid;
         private IUsbBulkTransport _bulk;
         private bool _initialized;
@@ -38,7 +42,7 @@ namespace LcdFusion.Drivers.Hid
             SerialNumber = serialNumber ?? "";
             NativeWidth = product.Width;
             NativeHeight = product.Height;
-            _hidFactory = hidFactory ?? (() => WinHidTransport.Open(VendorId, _pid, HidReportSize));
+            _hidFactory = hidFactory ?? (() => WinHidTransport.Open(VendorId, _pid, HidReportSize, null, SerialNumber));
             _bulkFactory = bulkFactory ?? (() => UsbBulkTransport.Open(VendorId, _pid, 0, SerialNumber));
 
             Capabilities = new DriverCapabilities
@@ -106,8 +110,11 @@ namespace LcdFusion.Drivers.Hid
                 try
                 {
                     EnsureInitializedLocked();
-                    byte[] pixels = PixelEncoders.ToRgbaZeroAlpha(bgra, width, height);
-                    UploadBucketLocked(pixels);
+                    int needed = width * height * 4;
+                    if (_rgbaBuf == null || _rgbaBuf.Length < needed)
+                        _rgbaBuf = new byte[needed];
+                    ConvertBgraToRgbaZeroAlpha(bgra, _rgbaBuf, width * height);
+                    UploadBucketLocked(_rgbaBuf, needed);
                     return new DirectSendResult(true, DisplayName + " active.");
                 }
                 catch (Exception ex)
@@ -137,11 +144,30 @@ namespace LcdFusion.Drivers.Hid
             _initialized = true;
         }
 
-        private void UploadBucketLocked(byte[] pixels)
+        private static unsafe void ConvertBgraToRgbaZeroAlpha(byte[] bgra, byte[] dst, int pixelCount)
+        {
+            fixed (byte* pSrc = bgra)
+            fixed (byte* pDst = dst)
+            {
+                byte* s = pSrc;
+                byte* d = pDst;
+                for (int i = 0; i < pixelCount; i++)
+                {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 0;
+                    s += 4;
+                    d += 4;
+                }
+            }
+        }
+
+        private void UploadBucketLocked(byte[] pixels, int pixelBytes)
         {
             byte bucket = _activeBucket;
             ushort memKb = bucket == 0 ? (ushort)0 : (ushort)12160;
-            ushort sizeKb = (ushort)((pixels.Length + 1023) / 1024);
+            ushort sizeKb = (ushort)((pixelBytes + 1023) / 1024);
 
             // Double-buffered bucket sequence: 36 03 -> 32 02 (delete) -> 32 01 (create) -> 36 01 (arm) -> bulk -> 36 02 -> 38 01 04 <bucket>
             SendHidCmdLocked(0x36, 0x03);
@@ -151,13 +177,19 @@ namespace LcdFusion.Drivers.Hid
                 (byte)(sizeKb & 0xFF), (byte)(sizeKb >> 8), 0x01);
             SendHidCmdLocked(0x36, 0x01, bucket);
 
-            byte[] bulkHdr = BuildBulkHeader(pixels.Length, 0x02);
-            _bulk.WriteBulk(BulkEpOut, bulkHdr, 0, bulkHdr.Length, 2000);
+            Array.Clear(_bulkHdrBuf, 0, _bulkHdrBuf.Length);
+            Buffer.BlockCopy(BulkMagic, 0, _bulkHdrBuf, 0, BulkMagic.Length);
+            _bulkHdrBuf[12] = 0x02;
+            _bulkHdrBuf[16] = (byte)(pixelBytes & 0xFF);
+            _bulkHdrBuf[17] = (byte)((pixelBytes >> 8) & 0xFF);
+            _bulkHdrBuf[18] = (byte)((pixelBytes >> 16) & 0xFF);
+            _bulkHdrBuf[19] = (byte)((pixelBytes >> 24) & 0xFF);
+            _bulk.WriteBulk(BulkEpOut, _bulkHdrBuf, 0, _bulkHdrBuf.Length, 2000);
 
             int chunkSize = _isKrakenZ ? 512 : 2 * 1024 * 1024;
-            for (int off = 0; off < pixels.Length; off += chunkSize)
+            for (int off = 0; off < pixelBytes; off += chunkSize)
             {
-                int take = Math.Min(chunkSize, pixels.Length - off);
+                int take = Math.Min(chunkSize, pixelBytes - off);
                 _bulk.WriteBulk(BulkEpOut, pixels, off, take, 3000);
             }
 
@@ -169,19 +201,21 @@ namespace LcdFusion.Drivers.Hid
 
         private byte[] SendHidCmdLocked(params byte[] cmd)
         {
-            byte[] pkt = BuildHidCommand(cmd);
-            _hid.WriteReport(pkt, 0, pkt.Length, 1000);
+            Array.Clear(_hidTxBuf, 0, HidReportSize);
+            int copy = Math.Min(cmd.Length, HidReportSize);
+            if (copy > 0)
+                Buffer.BlockCopy(cmd, 0, _hidTxBuf, 0, copy);
+            _hid.WriteReport(_hidTxBuf, 0, HidReportSize, 1000);
 
             // Read response, skipping unsolicited 75 01 cooler status reports
-            byte[] reply = new byte[HidReportSize];
             for (int attempt = 0; attempt < 8; attempt++)
             {
-                int n = _hid.ReadReport(reply, 0, reply.Length, 500);
+                int n = _hid.ReadReport(_hidRxBuf, 0, HidReportSize, 500);
                 if (n <= 0) break;
-                if (n >= 2 && reply[0] == 0x75 && reply[1] == 0x01) continue;
-                return reply;
+                if (n >= 2 && _hidRxBuf[0] == 0x75 && _hidRxBuf[1] == 0x01) continue;
+                return _hidRxBuf;
             }
-            return reply;
+            return _hidRxBuf;
         }
 
         public void ScreenOff()

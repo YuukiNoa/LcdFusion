@@ -230,7 +230,7 @@ namespace LcdFusion.Drivers.Usb
                 int w, h;
                 byte vic;
                 string serial;
-                if (!global::ValkyrieHidInitializer.TryProbePanel(out w, out h, out vic, out serial))
+                if (!global::ValkyrieHidInitializer.TryProbePanel(_usbSerial, _deviceIndex, out w, out h, out vic, out serial))
                     return false;
 
                 changed = ApplyDetectedPanelState(w, h, vic, serial);
@@ -380,6 +380,17 @@ namespace LcdFusion.Drivers.Usb
         {
             _disposed = true;
             Stop();
+            GC.SuppressFinalize(this);
+        }
+
+        ~UsbValkyrieMs9132Driver()
+        {
+            IntPtr hid = _hid;
+            _hid = IntPtr.Zero;
+            if (hid != IntPtr.Zero && hid != new IntPtr(-1))
+            {
+                try { global::ValkyrieHidInitializer.Close(hid); } catch { }
+            }
         }
 
         private void EnsureSessionLocked(out bool panelChanged)
@@ -421,7 +432,7 @@ namespace LcdFusion.Drivers.Usb
             try
             {
                 AppLogger.Info("Valkyrie", string.Format("Opening MS9132 session (panelMode={0}, initial={1}x{2}, fmt=0x{3:X2})", activePanelMode, activeW, activeH, pixelFmt));
-                hid = global::ValkyrieHidInitializer.Open();
+                hid = global::ValkyrieHidInitializer.Open(_usbSerial, _deviceIndex);
 
                 string serial;
                 global::ValkyrieHidInitializer.RunInit(hid, autoDetect, ref activeW, ref activeH, ref activeVic, out serial, pixelFmt);

@@ -12,6 +12,7 @@ namespace LcdFusion.Drivers.Serial
         protected readonly object Sync = new object();
         protected readonly DirtyRegionTracker DirtyTracker = new DirtyRegionTracker();
         private readonly Func<ISerialTransport> _transportFactory;
+        private byte[] _brightnessBuf;
         protected ISerialTransport Port;
         protected int CurrentBrightness = 100;
         protected bool Initialized;
@@ -101,9 +102,15 @@ namespace LcdFusion.Drivers.Serial
                     if (!rect.HasValue)
                         return new DirectSendResult(true, DisplayName + " unchanged.");
 
-                    byte[] pixels = (!Capabilities.SupportsHardwareBrightness && CurrentBrightness < 100)
-                        ? PixelEncoders.ApplyBrightness(bgra, CurrentBrightness)
-                        : bgra;
+                    byte[] pixels = bgra;
+                    if (!Capabilities.SupportsHardwareBrightness && CurrentBrightness < 100)
+                    {
+                        int needed = width * height * 4;
+                        if (_brightnessBuf == null || _brightnessBuf.Length < needed)
+                            _brightnessBuf = new byte[needed];
+                        PixelEncoders.ApplyBrightnessInto(bgra, _brightnessBuf, needed, CurrentBrightness);
+                        pixels = _brightnessBuf;
+                    }
 
                     OnSendRegion(Port, pixels, width, height, rect.Value);
                     return new DirectSendResult(true, DisplayName + " active.");

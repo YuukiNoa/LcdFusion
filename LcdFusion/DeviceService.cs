@@ -97,6 +97,26 @@ namespace LcdFusion
     {
         private static readonly Regex VidPidRegex = new Regex(@"VID_([0-9A-F]{4})&PID_([0-9A-F]{4})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex ComPortRegex = new Regex(@"\((COM\d+)\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly HashSet<ushort> KnownVids = BuildKnownVids();
+
+        private static HashSet<ushort> BuildKnownVids()
+        {
+            var set = new HashSet<ushort>
+            {
+                // Turing rev.C awake USB gadget VIDs not listed as primary VID in ProductCatalog
+                0x0525,
+                0x1D6B
+            };
+            if (ProductCatalog.Products != null)
+            {
+                for (int i = 0; i < ProductCatalog.Products.Length; i++)
+                {
+                    if (ProductCatalog.Products[i].Vid != 0)
+                        set.Add(ProductCatalog.Products[i].Vid);
+                }
+            }
+            return set;
+        }
 
         public static DeviceSnapshot Read()
         {
@@ -106,41 +126,9 @@ namespace LcdFusion
             snapshot.CheckedAt = DateTime.Now;
             var rawCandidates = new List<DetectedHardwareCandidate>();
 
-            try
+            if (!TryScanViaCfgMgr(snapshot, rawCandidates))
             {
-                // Narrow WQL query to USB/HID PnP nodes only (skips ~80% of unrelated PCI/ACPI/Software devices).
-                using (var searcher = new ManagementObjectSearcher(
-                    "SELECT Name, PNPDeviceID, ConfigManagerErrorCode FROM Win32_PnPEntity WHERE PNPDeviceID LIKE 'USB\\\\%' OR PNPDeviceID LIKE 'HID\\\\%'"))
-                using (var results = searcher.Get())
-                {
-                    foreach (ManagementObject item in results)
-                    {
-                        using (item)
-                        {
-                            var id = Convert.ToString(item["PNPDeviceID"]) ?? "";
-                            var name = Convert.ToString(item["Name"]) ?? "";
-                            var code = ToUInt(item["ConfigManagerErrorCode"]);
-
-                            if (Contains(id, "VID_0000&PID_0002") ||
-                                code == 43 ||
-                                Contains(name, "descrittore dispositivo non riuscita") ||
-                                Contains(name, "Device Descriptor Request Failed") ||
-                                Contains(name, "设备描述符请求失败"))
-                                snapshot.DescriptorFailure = true;
-
-                            DetectedHardwareCandidate cand = TryParseCandidate(id, name, code);
-                            if (cand != null)
-                            {
-                                EnrichCandidateFromCfgMgr(cand);
-                                rawCandidates.Add(cand);
-                            }
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                AppLogger.Warn("DeviceService", "WMI PnP scan failed: " + ex.Message);
+                ScanViaWmiFallback(snapshot, rawCandidates);
             }
 
             List<DetectedHardwareCandidate> candidates = DeduplicateCompositeCandidates(rawCandidates);
@@ -194,6 +182,144 @@ namespace LcdFusion
 
             snapshot.Devices = deviceList.ToArray();
             return snapshot;
+        }
+
+        private static bool TryScanViaCfgMgr(DeviceSnapshot snapshot, List<DetectedHardwareCandidate> rawCandidates)
+        {
+            try
+            {
+                string[] enumerators = { "USB", "HID" };
+                for (int e = 0; e < enumerators.Length; e++)
+                {
+                    uint listLen;
+                    uint cr = CM_Get_Device_ID_List_SizeW(out listLen, enumerators[e], CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT);
+                    if (cr != 0)
+                        return false;
+                    if (listLen <= 1)
+                        continue;
+
+                    char[] buf = new char[listLen];
+                    cr = CM_Get_Device_ID_ListW(enumerators[e], buf, listLen, CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT);
+                    if (cr != 0)
+                        return false;
+
+                    int start = 0;
+                    while (start < buf.Length && buf[start] != '\0')
+                    {
+                        int end = start;
+                        while (end < buf.Length && buf[end] != '\0') end++;
+                        string id = new string(buf, start, end - start);
+                        start = end + 1;
+
+                        if (string.IsNullOrEmpty(id)) continue;
+
+                        if (Contains(id, "VID_0000&PID_0002"))
+                        {
+                            snapshot.DescriptorFailure = true;
+                            continue;
+                        }
+
+                        Match m = VidPidRegex.Match(id);
+                        if (!m.Success) continue;
+
+                        ushort vid, pid;
+                        if (!ushort.TryParse(m.Groups[1].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out vid) ||
+                            !ushort.TryParse(m.Groups[2].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out pid))
+                            continue;
+
+                        uint devInst;
+                        if (CM_Locate_DevNodeW(out devInst, id, 0) != 0)
+                            continue;
+
+                        uint status, problem;
+                        uint code = (CM_Get_DevNode_Status(out status, out problem, devInst, 0) == 0) ? problem : 0;
+                        if (code == 43)
+                            snapshot.DescriptorFailure = true;
+
+                        // Pre-filter by known LCD vendor IDs before querying device properties / walking parent devnodes.
+                        if (!KnownVids.Contains(vid))
+                            continue;
+
+                        string name = QueryFriendlyOrDescName(devInst);
+                        if (Contains(name, "descrittore dispositivo non riuscita") ||
+                            Contains(name, "Device Descriptor Request Failed") ||
+                            Contains(name, "设备描述符请求失败"))
+                            snapshot.DescriptorFailure = true;
+
+                        DetectedHardwareCandidate cand = TryParseCandidate(id, name, code);
+                        if (cand != null)
+                        {
+                            EnrichCandidateFromCfgMgr(cand);
+                            rawCandidates.Add(cand);
+                        }
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("DeviceService", "CfgMgr32 PnP scan failed, falling back to WMI: " + ex.Message);
+                rawCandidates.Clear();
+                return false;
+            }
+        }
+
+        private static void ScanViaWmiFallback(DeviceSnapshot snapshot, List<DetectedHardwareCandidate> rawCandidates)
+        {
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher(
+                    "SELECT Name, PNPDeviceID, ConfigManagerErrorCode FROM Win32_PnPEntity WHERE PNPDeviceID LIKE 'USB\\\\%' OR PNPDeviceID LIKE 'HID\\\\%'"))
+                using (var results = searcher.Get())
+                {
+                    foreach (ManagementObject item in results)
+                    {
+                        using (item)
+                        {
+                            var id = Convert.ToString(item["PNPDeviceID"]) ?? "";
+                            var name = Convert.ToString(item["Name"]) ?? "";
+                            var code = ToUInt(item["ConfigManagerErrorCode"]);
+
+                            if (Contains(id, "VID_0000&PID_0002") ||
+                                code == 43 ||
+                                Contains(name, "descrittore dispositivo non riuscita") ||
+                                Contains(name, "Device Descriptor Request Failed") ||
+                                Contains(name, "设备描述符请求失败"))
+                                snapshot.DescriptorFailure = true;
+
+                            DetectedHardwareCandidate cand = TryParseCandidate(id, name, code);
+                            if (cand != null && KnownVids.Contains(cand.Vid))
+                            {
+                                EnrichCandidateFromCfgMgr(cand);
+                                rawCandidates.Add(cand);
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("DeviceService", "WMI PnP scan failed: " + ex.Message);
+            }
+        }
+
+        private static string QueryFriendlyOrDescName(uint devInst)
+        {
+            string friendly = QueryDevNodeStringProperty(devInst, DEVPKEY_Device_FriendlyName);
+            if (!string.IsNullOrWhiteSpace(friendly)) return friendly;
+            return QueryDevNodeStringProperty(devInst, DEVPKEY_Device_DeviceDesc);
+        }
+
+        private static string QueryDevNodeStringProperty(uint devInst, DEVPROPKEY key)
+        {
+            uint propType;
+            uint size = 0;
+            uint cr = CM_Get_DevNode_PropertyW(devInst, ref key, out propType, null, ref size, 0);
+            if (cr != CR_BUFFER_SMALL || size < 2 || size > 4096) return "";
+            byte[] buf = new byte[size];
+            cr = CM_Get_DevNode_PropertyW(devInst, ref key, out propType, buf, ref size, 0);
+            if (cr != 0 || propType != DEVPROP_TYPE_STRING) return "";
+            return System.Text.Encoding.Unicode.GetString(buf, 0, (int)size).TrimEnd('\0').Trim();
         }
 
         private static DetectedHardwareCandidate TryParseCandidate(string pnpId, string name, uint code)
@@ -425,8 +551,8 @@ namespace LcdFusion
                 ProtocolId = protocolId,
                 Label = label,
                 HardwareId = hardwareId,
-                InstanceId = "Non rilevato",
-                WindowsName = "Dispositivo non disponibile",
+                InstanceId = "Not detected",
+                WindowsName = "Device unavailable",
                 Present = false,
                 IsDynamic = false,
                 ErrorCode = 0
@@ -447,6 +573,8 @@ namespace LcdFusion
 
         private const uint CR_BUFFER_SMALL = 0x1A;
         private const uint DEVPROP_TYPE_STRING = 0x12;
+        private const uint CM_GETIDLIST_FILTER_ENUMERATOR = 0x00000001;
+        private const uint CM_GETIDLIST_FILTER_PRESENT = 0x00000100;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct DEVPROPKEY
@@ -455,11 +583,32 @@ namespace LcdFusion
             public uint pid;
         }
 
+        private static readonly DEVPROPKEY DEVPKEY_Device_DeviceDesc = new DEVPROPKEY
+        {
+            fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"),
+            pid = 2
+        };
+
+        private static readonly DEVPROPKEY DEVPKEY_Device_FriendlyName = new DEVPROPKEY
+        {
+            fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"),
+            pid = 14
+        };
+
         private static readonly DEVPROPKEY DEVPKEY_Device_BusReportedDeviceDesc = new DEVPROPKEY
         {
             fmtid = new Guid("540b947e-8b40-45bc-a8a2-6a0b894cbda2"),
             pid = 4
         };
+
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint CM_Get_Device_ID_List_SizeW(out uint pulLen, string pszFilter, uint ulFlags);
+
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint CM_Get_Device_ID_ListW(string pszFilter, [Out] char[] Buffer, uint BufferLen, uint ulFlags);
+
+        [DllImport("cfgmgr32.dll")]
+        private static extern uint CM_Get_DevNode_Status(out uint pulStatus, out uint pulProblemNumber, uint dnDevInst, uint ulFlags);
 
         [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
         private static extern uint CM_Locate_DevNodeW(out uint pdnDevInst, string pDeviceID, uint ulFlags);

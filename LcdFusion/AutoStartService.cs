@@ -234,7 +234,7 @@ namespace LcdFusion
                 if (!p.WaitForExit(ProcessTimeoutMs))
                 {
                     try { p.Kill(); } catch { }
-                    stdout = outBuf.ToString();
+                    lock (outBuf) stdout = outBuf.ToString();
                     stderr = "schtasks timed out after " + ProcessTimeoutMs + " ms";
                     return -1;
                 }

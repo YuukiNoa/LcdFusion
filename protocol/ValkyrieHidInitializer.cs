@@ -9,8 +9,7 @@ internal static class ValkyrieHidInitializer
     private static readonly object HidIoLock = new object();
     private const int CommandMaxAttempts = 3;
     private static string _lastReply;
-    private static IntPtr _cachedHidHandle = IntPtr.Zero;
-    private static int _cachedReportLength = 9;
+    private static readonly Dictionary<IntPtr, int> CachedReportLengths = new Dictionary<IntPtr, int>();
     private static byte[] _reusableReport = new byte[9];
     private static byte[] _reusableReply = new byte[9];
     private static readonly byte[] CommitPayload = new byte[] { 0xB5, 0x00, 0x32, 0, 0, 0, 0, 0 };
@@ -63,6 +62,7 @@ internal static class ValkyrieHidInitializer
 
     [DllImport("hid.dll")] private static extern void HidD_GetHidGuid(out Guid guid);
     [DllImport("hid.dll", SetLastError = true)] private static extern bool HidD_GetAttributes(IntPtr device, ref HidAttributes attributes);
+    [DllImport("hid.dll", SetLastError = true)] private static extern bool HidD_GetSerialNumberString(IntPtr device, byte[] buffer, int bufferLength);
     [DllImport("hid.dll", SetLastError = true)] private static extern bool HidD_SetFeature(IntPtr device, byte[] report, int length);
     [DllImport("hid.dll", SetLastError = true)] private static extern bool HidD_GetFeature(IntPtr device, byte[] report, int length);
     [DllImport("hid.dll", SetLastError = true)] private static extern bool HidD_GetPreparsedData(IntPtr device, out IntPtr preparsedData);
@@ -94,9 +94,14 @@ internal static class ValkyrieHidInitializer
     // Opens the Valkyrie HID interface (MI_00). Caller must Close() the returned handle.
     public static IntPtr Open()
     {
-        IntPtr hid = OpenValkyrieHid();
+        return Open(null, 0);
+    }
+
+    public static IntPtr Open(string serialNumber, int deviceIndex = 0)
+    {
+        IntPtr hid = OpenValkyrieHid(serialNumber, deviceIndex);
         if (hid == new IntPtr(-1))
-            throw new InvalidOperationException("Interfaccia HID Valkyrie non trovata.");
+            throw new InvalidOperationException("Valkyrie HID interface not found.");
         return hid;
     }
 
@@ -104,23 +109,19 @@ internal static class ValkyrieHidInitializer
     {
         lock (HidIoLock)
         {
-            if (hid == _cachedHidHandle)
-            {
-                _cachedHidHandle = IntPtr.Zero;
-                _cachedReportLength = 9;
-            }
+            CachedReportLengths.Remove(hid);
         }
         if (hid != IntPtr.Zero && hid != new IntPtr(-1)) CloseHandle(hid);
     }
 
     private static int GetCachedReportLengthLocked(IntPtr hid)
     {
-        if (hid == _cachedHidHandle && _cachedReportLength >= 9)
-            return _cachedReportLength;
+        int cached;
+        if (CachedReportLengths.TryGetValue(hid, out cached) && cached >= 9)
+            return cached;
         int fl = GetFeatureLength(hid);
         int len = fl >= 9 ? fl : 9;
-        _cachedHidHandle = hid;
-        _cachedReportLength = len;
+        CachedReportLengths[hid] = len;
         return len;
     }
 
@@ -175,7 +176,7 @@ internal static class ValkyrieHidInitializer
             foreach (HidCommand command in BuildGeometrySequence(width, height, vic, pixelFormat))
                 Command(hid, command.Payload, command.ReadReply, reportLength);
 
-            return "HID inizializzato (" + width + "x" + height + " VIC=0x" + vic.ToString("X2") +
+            return "HID initialized (" + width + "x" + height + " VIC=0x" + vic.ToString("X2") +
                    ", feature " + featureLength + " B, reply " + _lastReply + ")";
         }
     }
@@ -183,12 +184,17 @@ internal static class ValkyrieHidInitializer
     // Safely probes the 345F:9132 Flash SN via HID to identify panel resolution/VIC before streaming.
     public static bool TryProbePanel(out int width, out int height, out byte vic, out string serial)
     {
+        return TryProbePanel(null, 0, out width, out height, out vic, out serial);
+    }
+
+    public static bool TryProbePanel(string serialNumber, int deviceIndex, out int width, out int height, out byte vic, out string serial)
+    {
         width = 0; height = 0; vic = 0; serial = "";
         if (!Monitor.TryEnter(HidIoLock)) return false;
         IntPtr hid = new IntPtr(-1);
         try
         {
-            hid = OpenValkyrieHid();
+            hid = OpenValkyrieHid(serialNumber, deviceIndex);
             if (hid == new IntPtr(-1)) return false;
             int featureLength = GetFeatureLength(hid);
             int reportLength = featureLength >= 9 ? featureLength : 9;
@@ -465,13 +471,22 @@ internal static class ValkyrieHidInitializer
         return api + " " + BitConverter.ToString(payload) + " (Win32=" + win32Error + ": " + detail + ")";
     }
 
-    private static IntPtr OpenValkyrieHid()
+    private static string ReadHidSerialString(IntPtr handle)
+    {
+        byte[] buf = new byte[256];
+        if (!HidD_GetSerialNumberString(handle, buf, buf.Length))
+            return "";
+        return System.Text.Encoding.Unicode.GetString(buf).TrimEnd('\0').Trim();
+    }
+
+    private static IntPtr OpenValkyrieHid(string serialNumber, int deviceIndex)
     {
         Guid guid;
         HidD_GetHidGuid(out guid);
         IntPtr set = SetupDiGetClassDevs(ref guid, IntPtr.Zero, IntPtr.Zero, DigcfPresent | DigcfDeviceInterface);
         if (set == new IntPtr(-1)) return new IntPtr(-1);
 
+        var candidatePaths = new List<string>();
         try
         {
             for (uint index = 0; ; index++)
@@ -490,22 +505,53 @@ internal static class ValkyrieHidInitializer
                     string path = Marshal.PtrToStringAuto(IntPtr.Add(detail, 4));
                     if (string.IsNullOrEmpty(path) || path.IndexOf("vid_345f&pid_9132", StringComparison.OrdinalIgnoreCase) < 0)
                         continue;
-                    IntPtr handle = CreateFile(path, GenericRead | GenericWrite, ShareRead | ShareWrite,
-                                               IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
-                    if (handle == new IntPtr(-1)) continue;
-
-                    HidAttributes attributes = new HidAttributes { Size = Marshal.SizeOf(typeof(HidAttributes)) };
-                    if (HidD_GetAttributes(handle, ref attributes) &&
-                        attributes.VendorID == 0x345F &&
-                        attributes.ProductID == 0x9132 &&
-                        GetFeatureLength(handle) >= 9)
-                        return handle;
-                    CloseHandle(handle);
+                    candidatePaths.Add(path);
                 }
                 finally { Marshal.FreeHGlobal(detail); }
             }
         }
         finally { SetupDiDestroyDeviceInfoList(set); }
+
+        candidatePaths.Sort(StringComparer.OrdinalIgnoreCase);
+
+        bool requireSerial = !string.IsNullOrEmpty(serialNumber);
+        int validIndex = 0;
+        for (int i = 0; i < candidatePaths.Count; i++)
+        {
+            string path = candidatePaths[i];
+            IntPtr handle = CreateFile(path, GenericRead | GenericWrite, ShareRead | ShareWrite,
+                                       IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
+            if (handle == new IntPtr(-1)) continue;
+
+            HidAttributes attributes = new HidAttributes { Size = Marshal.SizeOf(typeof(HidAttributes)) };
+            bool isValid = HidD_GetAttributes(handle, ref attributes) &&
+                           attributes.VendorID == 0x345F &&
+                           attributes.ProductID == 0x9132 &&
+                           GetFeatureLength(handle) >= 9;
+            if (!isValid)
+            {
+                CloseHandle(handle);
+                continue;
+            }
+
+            if (requireSerial)
+            {
+                string sn = ReadHidSerialString(handle);
+                bool matches = string.Equals(sn, serialNumber, StringComparison.OrdinalIgnoreCase) ||
+                               path.IndexOf(serialNumber, StringComparison.OrdinalIgnoreCase) >= 0;
+                if (matches)
+                    return handle;
+                CloseHandle(handle);
+                continue;
+            }
+
+            if (validIndex == deviceIndex)
+                return handle;
+
+            validIndex++;
+            CloseHandle(handle);
+        }
+
         return new IntPtr(-1);
     }
 }

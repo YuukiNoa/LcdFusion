@@ -34,10 +34,10 @@ namespace LcdFusion.Drivers.Common
         private int _disposeFlag;
         private bool _disposeInnerOnExit;
 
-        // Latest-frame handoff (BGRA double-buffer or owned cloned Bitmap).
+        // Latest-frame handoff (BGRA double-buffer guarded by _inFlightBgra, or owned cloned Bitmap).
         private byte[] _slotA;
         private byte[] _slotB;
-        private bool _useSlotA = true;
+        private byte[] _inFlightBgra;
         private byte[] _pendingBgra;
         private int _pendingW;
         private int _pendingH;
@@ -188,16 +188,17 @@ namespace LcdFusion.Drivers.Common
                 if (_disposed) return new DirectSendResult(false, "Driver disposed.");
                 EnsureWorkerStartedLocked();
 
-                // Copy into alternating reusable slot so caller can reuse its BGRA buffer immediately.
-                byte[] dst = _useSlotA ? _slotA : _slotB;
+                // Write into whichever slot is NOT currently in-flight inside _inner.PushBgra,
+                // preventing producer overwrites while the worker thread is encoding/transmitting.
+                bool useA = !ReferenceEquals(_inFlightBgra, _slotA);
+                byte[] dst = useA ? _slotA : _slotB;
                 if (dst == null || dst.Length != needed)
                 {
                     dst = new byte[needed];
-                    if (_useSlotA) _slotA = dst;
+                    if (useA) _slotA = dst;
                     else _slotB = dst;
                 }
                 Buffer.BlockCopy(bgra, 0, dst, 0, needed);
-                _useSlotA = !_useSlotA;
 
                 _pendingBgra = dst;
                 _pendingW = width;
@@ -481,6 +482,7 @@ namespace LcdFusion.Drivers.Common
                         else if (_hasPendingBgra && _pendingBgra != null)
                         {
                             bgra = _pendingBgra;
+                            _inFlightBgra = bgra;
                             w = _pendingW;
                             h = _pendingH;
                             dirty = _pendingDirty;
@@ -572,6 +574,14 @@ namespace LcdFusion.Drivers.Common
                     }
                     finally
                     {
+                        if (bgra != null)
+                        {
+                            lock (_sync)
+                            {
+                                if (ReferenceEquals(_inFlightBgra, bgra))
+                                    _inFlightBgra = null;
+                            }
+                        }
                         if (bmp != null)
                         {
                             try { bmp.Dispose(); } catch { }
