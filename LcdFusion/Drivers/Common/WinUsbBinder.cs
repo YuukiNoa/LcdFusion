@@ -1,17 +1,19 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace LcdFusion.Drivers.Common
 {
     /// <summary>
     /// Built-in zero-Zadig WinUSB driver binder using Windows in-box winusb.inf + pnputil.exe.
-    /// Used exclusively for devices whose firmware lacks MS OS descriptors (e.g., Waveshare 2.8" udisp 303A:2986/2987).
+    /// Uses asynchronous stdout/stderr draining to prevent pipe deadlocks and an Admin-only staging directory.
     /// </summary>
     internal static class WinUsbBinder
     {
         private static readonly Regex VidPidRegex = new Regex(@"([0-9A-F]{4}):([0-9A-F]{4})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private const int PnpUtilTimeoutMs = 30000;
 
         public static bool TryBindWinUsb(string hardwareIdOrVidPid, out string message)
         {
@@ -24,23 +26,27 @@ namespace LcdFusion.Drivers.Common
 
             string vid = m.Groups[1].Value.ToUpperInvariant();
             string pid = m.Groups[2].Value.ToUpperInvariant();
-            string tempDir = Path.Combine(Path.GetTempPath(), "LcdFusion_WinUsb_" + vid + "_" + pid);
-            string infPath = Path.Combine(tempDir, "lcdfusion_winusb_" + vid + "_" + pid + ".inf");
+            string tempDir = null;
 
             try
             {
-                Directory.CreateDirectory(tempDir);
+                tempDir = PawnIoInstallerService.CreateProtectedStagingDirectory("winusb_" + vid + "_" + pid);
+                string infPath = Path.Combine(tempDir, "lcdfusion_winusb_" + vid + "_" + pid + ".inf");
                 string infContent = BuildWinUsbInf(vid, pid);
                 File.WriteAllText(infPath, infContent);
 
+                var outBuf = new StringBuilder();
+                var errBuf = new StringBuilder();
+
                 var psi = new ProcessStartInfo
                 {
-                    FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "pnputil.exe"),
+                    FileName = Path.Combine(Environment.SystemDirectory, "pnputil.exe"),
                     Arguments = "/add-driver \"" + infPath + "\" /install",
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardOutput = true,
-                    RedirectStandardError = true
+                    RedirectStandardError = true,
+                    WorkingDirectory = Environment.SystemDirectory
                 };
 
                 using (Process proc = Process.Start(psi))
@@ -50,9 +56,29 @@ namespace LcdFusion.Drivers.Common
                         message = "Failed to launch pnputil.exe.";
                         return false;
                     }
-                    string stdout = proc.StandardOutput.ReadToEnd();
-                    string stderr = proc.StandardError.ReadToEnd();
-                    proc.WaitForExit(30000);
+
+                    proc.OutputDataReceived += delegate (object s, DataReceivedEventArgs e)
+                    {
+                        if (e.Data != null) lock (outBuf) outBuf.AppendLine(e.Data);
+                    };
+                    proc.ErrorDataReceived += delegate (object s, DataReceivedEventArgs e)
+                    {
+                        if (e.Data != null) lock (errBuf) errBuf.AppendLine(e.Data);
+                    };
+                    proc.BeginOutputReadLine();
+                    proc.BeginErrorReadLine();
+
+                    if (!proc.WaitForExit(PnpUtilTimeoutMs))
+                    {
+                        try { proc.Kill(); } catch { }
+                        message = "pnputil.exe timed out after " + (PnpUtilTimeoutMs / 1000) + "s.";
+                        return false;
+                    }
+                    proc.WaitForExit();
+
+                    string stdout, stderr;
+                    lock (outBuf) stdout = outBuf.ToString();
+                    lock (errBuf) stderr = errBuf.ToString();
 
                     if (proc.ExitCode == 0 || proc.ExitCode == 259 || proc.ExitCode == 3010)
                     {
@@ -71,19 +97,20 @@ namespace LcdFusion.Drivers.Common
             }
             finally
             {
-                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+                try { if (!string.IsNullOrEmpty(tempDir) && Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
             }
         }
 
         internal static string BuildWinUsbInf(string vid, string pid)
         {
-            string guid = "{88BAE032-5A81-49F0-BC3D-A4FF138216D6}";
-            string ifaceGuid = "{A5DCBF10-6530-11D2-901F-00C04FB951ED}";
+            string classGuid = "{88BAE032-5A81-49F0-BC3D-A4FF138216D6}";
+            // Dedicated LcdFusion WinUSB device interface GUID (does not collide with system GUID_DEVINTERFACE_USB_DEVICE).
+            string ifaceGuid = "{7E9B4C2A-3D61-4F8B-9A14-8C52E10F4D72}";
             return
                 "[Version]\r\n" +
                 "Signature=\"$Windows NT$\"\r\n" +
                 "Class=USBDevice\r\n" +
-                "ClassGUID=" + guid + "\r\n" +
+                "ClassGUID=" + classGuid + "\r\n" +
                 "Provider=%ProviderName%\r\n" +
                 "DriverVer=01/01/2026,1.0.0.0\r\n\r\n" +
                 "[Manufacturer]\r\n" +

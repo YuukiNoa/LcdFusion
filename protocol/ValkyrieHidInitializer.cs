@@ -9,6 +9,11 @@ internal static class ValkyrieHidInitializer
     private static readonly object HidIoLock = new object();
     private const int CommandMaxAttempts = 3;
     private static string _lastReply;
+    private static IntPtr _cachedHidHandle = IntPtr.Zero;
+    private static int _cachedReportLength = 9;
+    private static byte[] _reusableReport = new byte[9];
+    private static byte[] _reusableReply = new byte[9];
+    private static readonly byte[] CommitPayload = new byte[] { 0xB5, 0x00, 0x32, 0, 0, 0, 0, 0 };
     private const uint DigcfPresent = 0x2;
     private const uint DigcfDeviceInterface = 0x10;
     private const uint GenericRead = 0x80000000;
@@ -97,7 +102,26 @@ internal static class ValkyrieHidInitializer
 
     public static void Close(IntPtr hid)
     {
+        lock (HidIoLock)
+        {
+            if (hid == _cachedHidHandle)
+            {
+                _cachedHidHandle = IntPtr.Zero;
+                _cachedReportLength = 9;
+            }
+        }
         if (hid != IntPtr.Zero && hid != new IntPtr(-1)) CloseHandle(hid);
+    }
+
+    private static int GetCachedReportLengthLocked(IntPtr hid)
+    {
+        if (hid == _cachedHidHandle && _cachedReportLength >= 9)
+            return _cachedReportLength;
+        int fl = GetFeatureLength(hid);
+        int len = fl >= 9 ? fl : 9;
+        _cachedHidHandle = hid;
+        _cachedReportLength = len;
+        return len;
     }
 
     // Full cold-start initialization sequence for MacroSilicon / MSDisplay (345F:9132).
@@ -252,8 +276,7 @@ internal static class ValkyrieHidInitializer
     {
         lock (HidIoLock)
         {
-            int featureLength = GetFeatureLength(hid);
-            int reportLength = featureLength >= 9 ? featureLength : 9;
+            int reportLength = GetCachedReportLengthLocked(hid);
             Command(hid, Payload(0xB5, 0xF5, 0x07), true, reportLength);
             Command(hid, Payload(0xB6, 0xF5, 0x07, 0x00), false, reportLength);
             Command(hid, Payload(0xA6, 0x05, 0x01, 0x00), false, reportLength);
@@ -266,9 +289,8 @@ internal static class ValkyrieHidInitializer
     {
         lock (HidIoLock)
         {
-            int featureLength = GetFeatureLength(hid);
-            int reportLength = featureLength >= 9 ? featureLength : 9;
-            Command(hid, Payload(0xB5, 0x00, 0x32), true, reportLength);
+            int reportLength = GetCachedReportLengthLocked(hid);
+            CommandCore(hid, CommitPayload, true, reportLength, captureReplyText: false);
         }
     }
 
@@ -376,13 +398,20 @@ internal static class ValkyrieHidInitializer
 
     private static void Command(IntPtr hid, byte[] payload, bool readReply, int reportLength)
     {
-        CommandWithReply(hid, payload, readReply, reportLength);
+        CommandCore(hid, payload, readReply, reportLength, captureReplyText: true);
     }
 
     private static byte[] CommandWithReply(IntPtr hid, byte[] payload, bool readReply, int reportLength)
     {
+        return CommandCore(hid, payload, readReply, reportLength, captureReplyText: true);
+    }
+
+    private static byte[] CommandCore(IntPtr hid, byte[] payload, bool readReply, int reportLength, bool captureReplyText)
+    {
         int len = reportLength >= 9 ? reportLength : 9;
-        byte[] report = new byte[len];
+        if (_reusableReport.Length != len) _reusableReport = new byte[len];
+        byte[] report = _reusableReport;
+        Array.Clear(report, 0, len);
         Buffer.BlockCopy(payload, 0, report, 1, 8);
 
         int lastError = 0;
@@ -402,13 +431,23 @@ internal static class ValkyrieHidInitializer
 
         if (readReply)
         {
-            byte[] reply = new byte[len];
+            byte[] reply;
+            if (captureReplyText)
+            {
+                reply = new byte[len];
+            }
+            else
+            {
+                if (_reusableReply.Length != len) _reusableReply = new byte[len];
+                reply = _reusableReply;
+            }
             for (int attempt = 1; attempt <= CommandMaxAttempts; attempt++)
             {
                 Array.Clear(reply, 0, reply.Length);
                 if (HidD_GetFeature(hid, reply, reply.Length))
                 {
-                    _lastReply = BitConverter.ToString(reply);
+                    if (captureReplyText)
+                        _lastReply = BitConverter.ToString(reply);
                     return reply;
                 }
                 lastError = Marshal.GetLastWin32Error();
@@ -442,12 +481,15 @@ internal static class ValkyrieHidInitializer
 
                 uint required;
                 SetupDiGetDeviceInterfaceDetail(set, ref data, IntPtr.Zero, 0, out required, IntPtr.Zero);
+                if (required < 8 || required > 65536) continue;
                 IntPtr detail = Marshal.AllocHGlobal((int)required);
                 try
                 {
                     Marshal.WriteInt32(detail, IntPtr.Size == 8 ? 8 : 6);
                     if (!SetupDiGetDeviceInterfaceDetail(set, ref data, detail, required, out required, IntPtr.Zero)) continue;
                     string path = Marshal.PtrToStringAuto(IntPtr.Add(detail, 4));
+                    if (string.IsNullOrEmpty(path) || path.IndexOf("vid_345f&pid_9132", StringComparison.OrdinalIgnoreCase) < 0)
+                        continue;
                     IntPtr handle = CreateFile(path, GenericRead | GenericWrite, ShareRead | ShareWrite,
                                                IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
                     if (handle == new IntPtr(-1)) continue;

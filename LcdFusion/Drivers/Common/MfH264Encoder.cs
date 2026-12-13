@@ -7,7 +7,8 @@ namespace LcdFusion.Drivers.Common
 {
     /// <summary>
     /// Clean-room Windows Media Foundation H.264 Annex B encoder (in-box on Windows 10/11, zero GPL dependencies).
-    /// Configured for TURZX V1.x hardware decoders: Constrained Baseline/Main, 0 B-frames, low latency, BT.601 NV12 input.
+    /// Prefers hardware H.264 MFT (NVENC/QSV/AMF) with automatic fallback to Windows CMSH264EncoderMFT.
+    /// Uses unsafe direct-to-buffer NV12 conversion and reuses COM samples/buffers to avoid per-frame unmanaged churn.
     /// </summary>
     internal sealed class MfH264Encoder : IDisposable
     {
@@ -20,7 +21,13 @@ namespace LcdFusion.Drivers.Common
         private const int MFT_MESSAGE_COMMAND_FLUSH = 0x00000000;
         private const int MFT_MESSAGE_COMMAND_DRAIN = 0x00000001;
 
+        private const uint MFT_ENUM_FLAG_HARDWARE = 0x00000004;
+        private const uint MFT_ENUM_FLAG_SORTANDFILTER = 0x00000040;
+
+        private static readonly Guid MFT_CATEGORY_VIDEO_ENCODER = new Guid("f79eac7d-e545-4387-bdee-d647d7bde42a");
         private static readonly Guid CLSID_CMSH264EncoderMFT = new Guid("6ca50344-051a-4ded-9779-a43305165e35");
+        private static readonly Guid IID_IMFTransform = new Guid("bf94c121-5b05-4e6f-8000-ba598961414d");
+
         private static readonly Guid MF_MT_MAJOR_TYPE = new Guid("48eba18e-f8c9-4687-bf11-0a74c9f96a8f");
         private static readonly Guid MF_MT_SUBTYPE = new Guid("f7e34c9a-42e8-4714-b74b-cb29d72c35e5");
         private static readonly Guid MF_MT_AVG_BITRATE = new Guid("20332624-fb0d-4d9e-bd0d-cbf6786c102e");
@@ -42,18 +49,25 @@ namespace LcdFusion.Drivers.Common
         private static readonly Guid CODECAPI_AVEncVideoForceKeyFrame = new Guid("398c1b98-8353-475a-9ef2-8f265d260345");
         private static readonly Guid CODECAPI_AVEncCommonMeanBitRate = new Guid("f7222374-2144-4815-b550-a37f8e12ee52");
 
+        private const int MFT_OUTPUT_STREAM_PROVIDES_SAMPLES = 0x00000100;
+        private const int MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES = 0x00000200;
+
         private readonly int _width;
         private readonly int _height;
         private readonly int _fps;
         private readonly bool _fullRange;
-        private readonly byte[] _nv12Buffer;
+        private readonly int _nv12Size;
+        private readonly MemoryStream _outStream = new MemoryStream(65536);
+
         private IMFTransform _mft;
         private ICodecAPI _codecApi;
-        private const int MFT_OUTPUT_STREAM_PROVIDES_SAMPLES = 0x00000100;
-        private const int MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES = 0x00000200;
+        private IMFSample _reusableOutSample;
+        private IMFMediaBuffer _reusableOutBuf;
+        private byte[] _copyChunk = new byte[65536];
 
         private bool _mfStarted;
         private bool _mftProvidesSamples;
+        private bool _isHardware;
         private bool _disposed;
         private long _frameIndex;
         private int _outputBufSize;
@@ -61,6 +75,7 @@ namespace LcdFusion.Drivers.Common
         public int Width { get { return _width; } }
         public int Height { get { return _height; } }
         public int Fps { get { return _fps; } }
+        public bool IsHardware { get { return _isHardware; } }
         public bool IsReady { get { return !_disposed && _mft != null; } }
         internal int LastProcessOutputHr { get; private set; }
         internal int OutputStreamFlags { get; private set; }
@@ -74,7 +89,7 @@ namespace LcdFusion.Drivers.Common
             _height = height;
             _fps = Math.Max(1, Math.Min(60, fps));
             _fullRange = fullRange;
-            _nv12Buffer = new byte[width * height * 3 / 2];
+            _nv12Size = width * height * 3 / 2;
 
             int hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
             if (hr < 0) Marshal.ThrowExceptionForHR(hr);
@@ -82,32 +97,164 @@ namespace LcdFusion.Drivers.Common
 
             try
             {
-                Type mftType = Type.GetTypeFromCLSID(CLSID_CMSH264EncoderMFT);
-                if (mftType == null)
-                    throw new InvalidOperationException("Windows Media Foundation H.264 MFT not registered.");
-
-                _mft = (IMFTransform)Activator.CreateInstance(mftType);
-                _codecApi = _mft as ICodecAPI;
-
-                ConfigureCodecApi(bitrateBps);
-                ConfigureMediaTypes(bitrateBps);
-
-                hr = _mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, IntPtr.Zero);
-                if (hr < 0) Marshal.ThrowExceptionForHR(hr);
-                hr = _mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, IntPtr.Zero);
-                if (hr < 0) Marshal.ThrowExceptionForHR(hr);
-
-                MFT_OUTPUT_STREAM_INFO info;
-                hr = _mft.GetOutputStreamInfo(0, out info);
-                OutputStreamFlags = hr >= 0 ? info.dwFlags : hr;
-                _mftProvidesSamples = hr >= 0 && (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
-                _outputBufSize = (hr >= 0 && info.cbSize > 0) ? Math.Max(info.cbSize, 262144) : 524288;
+                // Prefer hardware H.264 MFT (sync-only or low-latency HW encoder) with clean fallback to Windows software MFT.
+                if (!TryInitializeHardwareMft(bitrateBps))
+                {
+                    InitializeSoftwareMft(bitrateBps);
+                }
             }
             catch
             {
                 Dispose();
                 throw;
             }
+        }
+
+        ~MfH264Encoder()
+        {
+            DisposeInternal(false);
+        }
+
+        private bool TryInitializeHardwareMft(int bitrateBps)
+        {
+            IntPtr ppActivate = IntPtr.Zero;
+            uint count = 0;
+            try
+            {
+                var inType = new MFT_REGISTER_TYPE_INFO { guidMajorType = MFMediaType_Video, guidSubtype = MFVideoFormat_NV12 };
+                var outType = new MFT_REGISTER_TYPE_INFO { guidMajorType = MFMediaType_Video, guidSubtype = MFVideoFormat_H264 };
+                int hr = MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                    ref inType,
+                    ref outType,
+                    out ppActivate,
+                    out count);
+                if (hr < 0 || count == 0 || ppActivate == IntPtr.Zero) return false;
+
+                for (uint i = 0; i < count; i++)
+                {
+                    IntPtr pAct = Marshal.ReadIntPtr(ppActivate, (int)(i * IntPtr.Size));
+                    if (pAct == IntPtr.Zero) continue;
+                    IMFActivate act = null;
+                    IMFTransform candidate = null;
+                    try
+                    {
+                        act = (IMFActivate)Marshal.GetObjectForIUnknown(pAct);
+                        Guid iid = IID_IMFTransform;
+                        object obj;
+                        if (act.ActivateObject(ref iid, out obj) < 0 || obj == null) continue;
+                        candidate = (IMFTransform)obj;
+
+                        // Skip async-only hardware MFTs (they require IMFMediaEventGenerator event pumping).
+                        IMFAttributes attrs;
+                        if (candidate.GetAttributes(out attrs) >= 0 && attrs != null)
+                        {
+                            try
+                            {
+                                Guid asyncKey = new Guid("f81a699a-649a-497d-8c73-29f8fed6ad7a"); // MF_TRANSFORM_ASYNC
+                                uint isAsync;
+                                if (attrs.GetUINT32(ref asyncKey, out isAsync) >= 0 && isAsync != 0)
+                                    continue;
+                            }
+                            finally { Marshal.ReleaseComObject(attrs); }
+                        }
+
+                        _mft = candidate;
+                        candidate = null;
+                        _codecApi = _mft as ICodecAPI;
+                        ConfigureCodecApi(bitrateBps);
+                        ConfigureMediaTypes(bitrateBps);
+                        StartStreaming();
+                        _isHardware = true;
+                        return true;
+                    }
+                    catch
+                    {
+                        ReleaseMftState();
+                    }
+                    finally
+                    {
+                        if (candidate != null) { try { Marshal.ReleaseComObject(candidate); } catch { } }
+                        if (act != null) { try { Marshal.ReleaseComObject(act); } catch { } }
+                    }
+                }
+            }
+            catch
+            {
+                ReleaseMftState();
+            }
+            finally
+            {
+                if (ppActivate != IntPtr.Zero)
+                {
+                    for (uint i = 0; i < count; i++)
+                    {
+                        IntPtr pAct = Marshal.ReadIntPtr(ppActivate, (int)(i * IntPtr.Size));
+                        if (pAct != IntPtr.Zero) Marshal.Release(pAct);
+                    }
+                    Marshal.FreeCoTaskMem(ppActivate);
+                }
+            }
+            return false;
+        }
+
+        private void InitializeSoftwareMft(int bitrateBps)
+        {
+            Type mftType = Type.GetTypeFromCLSID(CLSID_CMSH264EncoderMFT);
+            if (mftType == null)
+                throw new InvalidOperationException("Windows Media Foundation H.264 MFT not registered.");
+
+            _mft = (IMFTransform)Activator.CreateInstance(mftType);
+            _codecApi = _mft as ICodecAPI;
+            ConfigureCodecApi(bitrateBps);
+            ConfigureMediaTypes(bitrateBps);
+            StartStreaming();
+            _isHardware = false;
+        }
+
+        private void StartStreaming()
+        {
+            int hr = _mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, IntPtr.Zero);
+            if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+            hr = _mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, IntPtr.Zero);
+            if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+            RefreshOutputStreamInfo();
+        }
+
+        private void RefreshOutputStreamInfo()
+        {
+            MFT_OUTPUT_STREAM_INFO info;
+            int hr = _mft.GetOutputStreamInfo(0, out info);
+            OutputStreamFlags = hr >= 0 ? info.dwFlags : hr;
+            _mftProvidesSamples = hr >= 0 && (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+            int neededSize = (hr >= 0 && info.cbSize > 0) ? Math.Max(info.cbSize, 262144) : 524288;
+            if (neededSize != _outputBufSize)
+            {
+                ReleaseReusableOutSample();
+                _outputBufSize = neededSize;
+            }
+        }
+
+        private void EnsureReusableOutSample()
+        {
+            if (_reusableOutSample != null && _reusableOutBuf != null) return;
+            ReleaseReusableOutSample();
+            int hr = MFCreateSample(out _reusableOutSample);
+            if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+            hr = MFCreateMemoryBuffer(_outputBufSize, out _reusableOutBuf);
+            if (hr < 0)
+            {
+                ReleaseReusableOutSample();
+                Marshal.ThrowExceptionForHR(hr);
+            }
+            _reusableOutSample.AddBuffer(_reusableOutBuf);
+        }
+
+        private void ReleaseReusableOutSample()
+        {
+            if (_reusableOutBuf != null) { try { Marshal.ReleaseComObject(_reusableOutBuf); } catch { } _reusableOutBuf = null; }
+            if (_reusableOutSample != null) { try { Marshal.ReleaseComObject(_reusableOutSample); } catch { } _reusableOutSample = null; }
         }
 
         private void ConfigureCodecApi(int bitrateBps)
@@ -143,6 +290,11 @@ namespace LcdFusion.Drivers.Common
             catch { }
         }
 
+        private static void CheckHr(int hr)
+        {
+            if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+        }
+
         private void ConfigureMediaTypes(int bitrateBps)
         {
             ulong frameSize = ((ulong)(uint)_width << 32) | (uint)_height;
@@ -151,23 +303,21 @@ namespace LcdFusion.Drivers.Common
 
             // Output type (H.264 Annex B)
             IMFMediaType outType;
-            int hr = MFCreateMediaType(out outType);
-            if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+            CheckHr(MFCreateMediaType(out outType));
             try
             {
-                outType.SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                outType.SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-                outType.SetUINT32(MF_MT_AVG_BITRATE, (uint)Math.Max(500000, bitrateBps));
-                outType.SetUINT32(MF_MT_INTERLACE_MODE, 2); // Progressive
-                outType.SetUINT64(MF_MT_FRAME_SIZE, frameSize);
-                outType.SetUINT64(MF_MT_FRAME_RATE, frameRate);
-                outType.SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, par);
-                outType.SetUINT32(MF_MT_MPEG2_PROFILE, 66); // Constrained Baseline
+                CheckHr(outType.SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
+                CheckHr(outType.SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264));
+                CheckHr(outType.SetUINT32(MF_MT_AVG_BITRATE, (uint)Math.Max(500000, bitrateBps)));
+                CheckHr(outType.SetUINT32(MF_MT_INTERLACE_MODE, 2)); // Progressive
+                CheckHr(outType.SetUINT64(MF_MT_FRAME_SIZE, frameSize));
+                CheckHr(outType.SetUINT64(MF_MT_FRAME_RATE, frameRate));
+                CheckHr(outType.SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, par));
+                outType.SetUINT32(MF_MT_MPEG2_PROFILE, 66); // Constrained Baseline (best effort)
                 outType.SetUINT32(MF_MT_YUV_MATRIX, 2);     // BT.601
                 outType.SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, _fullRange ? 1u : 2u);
 
-                hr = _mft.SetOutputType(0, outType, 0);
-                if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+                CheckHr(_mft.SetOutputType(0, outType, 0));
             }
             finally
             {
@@ -176,21 +326,19 @@ namespace LcdFusion.Drivers.Common
 
             // Input type (NV12)
             IMFMediaType inType;
-            hr = MFCreateMediaType(out inType);
-            if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+            CheckHr(MFCreateMediaType(out inType));
             try
             {
-                inType.SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                inType.SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-                inType.SetUINT32(MF_MT_INTERLACE_MODE, 2);
-                inType.SetUINT64(MF_MT_FRAME_SIZE, frameSize);
-                inType.SetUINT64(MF_MT_FRAME_RATE, frameRate);
-                inType.SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, par);
+                CheckHr(inType.SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
+                CheckHr(inType.SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12));
+                CheckHr(inType.SetUINT32(MF_MT_INTERLACE_MODE, 2));
+                CheckHr(inType.SetUINT64(MF_MT_FRAME_SIZE, frameSize));
+                CheckHr(inType.SetUINT64(MF_MT_FRAME_RATE, frameRate));
+                CheckHr(inType.SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, par));
                 inType.SetUINT32(MF_MT_YUV_MATRIX, 2);
                 inType.SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, _fullRange ? 1u : 2u);
 
-                hr = _mft.SetInputType(0, inType, 0);
-                if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+                CheckHr(_mft.SetInputType(0, inType, 0));
             }
             finally
             {
@@ -225,7 +373,7 @@ namespace LcdFusion.Drivers.Common
         /// <summary>
         /// Encodes a BGRA32 frame and returns Annex B H.264 bytes (or null if encoder buffered input).
         /// </summary>
-        public byte[] EncodeBgraFrame(byte[] bgra, bool forceKeyFrame = false)
+        public unsafe byte[] EncodeBgraFrame(byte[] bgra, bool forceKeyFrame = false)
         {
             if (_disposed || _mft == null) throw new ObjectDisposedException("MfH264Encoder");
             if (bgra == null || bgra.Length < _width * _height * 4)
@@ -233,31 +381,31 @@ namespace LcdFusion.Drivers.Common
 
             if (forceKeyFrame) ForceKeyFrame();
 
-            BgraToNv12(bgra, _width, _height, _nv12Buffer, _fullRange);
-
             IMFSample inSample;
-            int hr = MFCreateSample(out inSample);
-            if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+            CheckHr(MFCreateSample(out inSample));
             try
             {
                 IMFMediaBuffer inBuf;
-                hr = MFCreateMemoryBuffer(_nv12Buffer.Length, out inBuf);
-                if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+                CheckHr(MFCreateMemoryBuffer(_nv12Size, out inBuf));
                 try
                 {
                     IntPtr ptr;
                     int maxLen, curLen;
-                    hr = inBuf.Lock(out ptr, out maxLen, out curLen);
-                    if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+                    CheckHr(inBuf.Lock(out ptr, out maxLen, out curLen));
                     try
                     {
-                        Marshal.Copy(_nv12Buffer, 0, ptr, _nv12Buffer.Length);
+                        if (maxLen < _nv12Size)
+                            throw new InvalidOperationException("Media Foundation NV12 buffer smaller than required.");
+                        fixed (byte* pBgra = bgra)
+                        {
+                            BgraToNv12Core(pBgra, _width, _height, (byte*)ptr, _fullRange);
+                        }
                     }
                     finally
                     {
                         inBuf.Unlock();
                     }
-                    inBuf.SetCurrentLength(_nv12Buffer.Length);
+                    inBuf.SetCurrentLength(_nv12Size);
                     inSample.AddBuffer(inBuf);
                 }
                 finally
@@ -270,8 +418,7 @@ namespace LcdFusion.Drivers.Common
                 inSample.SetSampleDuration(duration100Ns);
                 _frameIndex++;
 
-                hr = _mft.ProcessInput(0, inSample, 0);
-                if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+                CheckHr(_mft.ProcessInput(0, inSample, 0));
             }
             finally
             {
@@ -288,143 +435,223 @@ namespace LcdFusion.Drivers.Common
             return DrainOutput();
         }
 
-        private byte[] DrainOutput()
+        private bool RenegotiateOutputType()
         {
-            using (var ms = new MemoryStream())
+            IMFMediaType newType = null;
+            try
             {
-                while (true)
-                {
-                    IMFSample callerSample = null;
-                    IMFMediaBuffer callerBuf = null;
-                    IMFSample resultSample = null;
-                    var dataBuf = new MFT_OUTPUT_DATA_BUFFER
-                    {
-                        dwStreamID = 0,
-                        pSample = IntPtr.Zero,
-                        dwStatus = 0,
-                        pEvents = IntPtr.Zero
-                    };
-
-                    try
-                    {
-                        if (!_mftProvidesSamples)
-                        {
-                            if (MFCreateSample(out callerSample) < 0) break;
-                            if (MFCreateMemoryBuffer(_outputBufSize, out callerBuf) < 0) break;
-                            callerSample.AddBuffer(callerBuf);
-                            dataBuf.pSample = Marshal.GetIUnknownForObject(callerSample);
-                        }
-
-                        int status;
-                        int hr = _mft.ProcessOutput(0, 1, ref dataBuf, out status);
-                        LastProcessOutputHr = hr;
-
-                        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT)
-                            break;
-                        if (hr == MF_E_TRANSFORM_STREAM_CHANGE)
-                            continue;
-                        if (hr < 0)
-                            break;
-
-                        if (dataBuf.pSample != IntPtr.Zero)
-                            resultSample = (IMFSample)Marshal.GetObjectForIUnknown(dataBuf.pSample);
-                        else
-                            resultSample = callerSample;
-
-                        if (resultSample != null)
-                        {
-                            IMFMediaBuffer contig;
-                            if (resultSample.ConvertToContiguousBuffer(out contig) >= 0 && contig != null)
-                            {
-                                try
-                                {
-                                    IntPtr ptr;
-                                    int maxLen, curLen;
-                                    if (contig.Lock(out ptr, out maxLen, out curLen) >= 0)
-                                    {
-                                        try
-                                        {
-                                            if (curLen > 0)
-                                            {
-                                                byte[] chunk = new byte[curLen];
-                                                Marshal.Copy(ptr, chunk, 0, curLen);
-                                                ms.Write(chunk, 0, curLen);
-                                            }
-                                        }
-                                        finally
-                                        {
-                                            contig.Unlock();
-                                        }
-                                    }
-                                }
-                                finally
-                                {
-                                    Marshal.ReleaseComObject(contig);
-                                }
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        if (dataBuf.pSample != IntPtr.Zero) Marshal.Release(dataBuf.pSample);
-                        if (dataBuf.pEvents != IntPtr.Zero) Marshal.Release(dataBuf.pEvents);
-                        if (resultSample != null && !ReferenceEquals(resultSample, callerSample)) Marshal.ReleaseComObject(resultSample);
-                        if (callerBuf != null) Marshal.ReleaseComObject(callerBuf);
-                        if (callerSample != null) Marshal.ReleaseComObject(callerSample);
-                    }
-                }
-                return ms.Length > 0 ? ms.ToArray() : null;
+                int hr = _mft.GetOutputAvailableType(0, 0, out newType);
+                if (hr < 0 || newType == null) return false;
+                hr = _mft.SetOutputType(0, newType, 0);
+                if (hr < 0) return false;
+                RefreshOutputStreamInfo();
+                return true;
+            }
+            finally
+            {
+                if (newType != null) Marshal.ReleaseComObject(newType);
             }
         }
 
-        /// <summary>
-        /// Converts BGRA32 to NV12 (BT.601 limited or full range).
-        /// </summary>
-        internal static void BgraToNv12(byte[] bgra, int width, int height, byte[] nv12, bool fullRange)
+        private byte[] DrainOutput()
         {
-            int yPlaneSize = width * height;
-            int uvOffset = yPlaneSize;
+            _outStream.SetLength(0);
+            _outStream.Position = 0;
 
-            for (int y = 0; y < height; y++)
+            int streamChanges = 0;
+            const int maxIterations = 64;
+
+            for (int iter = 0; iter < maxIterations; iter++)
             {
-                int srcRow = y * width * 4;
-                int dstYRow = y * width;
-                bool doUv = (y & 1) == 0;
-                int dstUvRow = uvOffset + (y >> 1) * width;
-
-                for (int x = 0; x < width; x++)
+                IMFSample mftProvidedSample = null;
+                var dataBuf = new MFT_OUTPUT_DATA_BUFFER
                 {
-                    int si = srcRow + x * 4;
-                    int b = bgra[si];
-                    int g = bgra[si + 1];
-                    int r = bgra[si + 2];
+                    dwStreamID = 0,
+                    pSample = IntPtr.Zero,
+                    dwStatus = 0,
+                    pEvents = IntPtr.Zero
+                };
 
-                    int yVal;
-                    if (fullRange)
-                        yVal = ((77 * r + 150 * g + 29 * b + 128) >> 8);
-                    else
-                        yVal = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-
-                    nv12[dstYRow + x] = (byte)(yVal < 0 ? 0 : (yVal > 255 ? 255 : yVal));
-
-                    if (doUv && (x & 1) == 0)
+                try
+                {
+                    if (!_mftProvidesSamples)
                     {
-                        int uVal, vVal;
-                        if (fullRange)
+                        EnsureReusableOutSample();
+                        _reusableOutBuf.SetCurrentLength(0);
+                        dataBuf.pSample = Marshal.GetIUnknownForObject(_reusableOutSample);
+                    }
+
+                    int status;
+                    int hr = _mft.ProcessOutput(0, 1, ref dataBuf, out status);
+                    LastProcessOutputHr = hr;
+
+                    if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT)
+                        break;
+
+                    if (hr == MF_E_TRANSFORM_STREAM_CHANGE)
+                    {
+                        streamChanges++;
+                        if (streamChanges > 4 || !RenegotiateOutputType())
+                            break;
+                        continue;
+                    }
+
+                    if (hr < 0)
+                        break;
+
+                    IMFSample sampleToRead;
+                    if (_mftProvidesSamples)
+                    {
+                        if (dataBuf.pSample == IntPtr.Zero) continue;
+                        mftProvidedSample = (IMFSample)Marshal.GetObjectForIUnknown(dataBuf.pSample);
+                        sampleToRead = mftProvidedSample;
+                    }
+                    else
+                    {
+                        // Do NOT call GetObjectForIUnknown on our own caller sample (would bump RCW refcount to 2 and leak).
+                        sampleToRead = _reusableOutSample;
+                    }
+
+                    if (sampleToRead != null)
+                    {
+                        IMFMediaBuffer contig;
+                        if (sampleToRead.ConvertToContiguousBuffer(out contig) >= 0 && contig != null)
                         {
-                            uVal = ((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128;
-                            vVal = ((128 * r - 107 * g - 21 * b + 128) >> 8) + 128;
+                            try
+                            {
+                                IntPtr ptr;
+                                int maxLen, curLen;
+                                if (contig.Lock(out ptr, out maxLen, out curLen) >= 0)
+                                {
+                                    try
+                                    {
+                                        if (curLen > 0)
+                                        {
+                                            if (_copyChunk.Length < curLen)
+                                                _copyChunk = new byte[Math.Max(curLen, _copyChunk.Length * 2)];
+                                            Marshal.Copy(ptr, _copyChunk, 0, curLen);
+                                            _outStream.Write(_copyChunk, 0, curLen);
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        contig.Unlock();
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                Marshal.ReleaseComObject(contig);
+                            }
                         }
-                        else
-                        {
-                            uVal = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                            vVal = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                        }
-                        nv12[dstUvRow + x] = (byte)(uVal < 0 ? 0 : (uVal > 255 ? 255 : uVal));
-                        nv12[dstUvRow + x + 1] = (byte)(vVal < 0 ? 0 : (vVal > 255 ? 255 : vVal));
+                    }
+                }
+                finally
+                {
+                    if (dataBuf.pSample != IntPtr.Zero) Marshal.Release(dataBuf.pSample);
+                    if (dataBuf.pEvents != IntPtr.Zero) Marshal.Release(dataBuf.pEvents);
+                    if (mftProvidedSample != null) Marshal.ReleaseComObject(mftProvidedSample);
+                }
+            }
+
+            if (_outStream.Length == 0) return null;
+            int total = (int)_outStream.Length;
+            byte[] result = new byte[total];
+            Buffer.BlockCopy(_outStream.GetBuffer(), 0, result, 0, total);
+            return result;
+        }
+
+        /// <summary>
+        /// Converts BGRA32 to NV12 (BT.601 limited or full range) with 2x2 row-pair unrolling and averaged 2x2 chroma.
+        /// </summary>
+        internal static unsafe void BgraToNv12(byte[] bgra, int width, int height, byte[] nv12, bool fullRange)
+        {
+            if (bgra == null || nv12 == null || width <= 0 || height <= 0) return;
+            if (bgra.Length < width * height * 4 || nv12.Length < width * height * 3 / 2) return;
+            fixed (byte* pBgra = bgra)
+            fixed (byte* pNv12 = nv12)
+            {
+                BgraToNv12Core(pBgra, width, height, pNv12, fullRange);
+            }
+        }
+
+        private static unsafe void BgraToNv12Core(byte* bgra, int width, int height, byte* nv12, bool fullRange)
+        {
+            int stride = width * 4;
+            byte* yPlane = nv12;
+            byte* uvPlane = nv12 + width * height;
+
+            if (fullRange)
+            {
+                for (int y = 0; y < height; y += 2)
+                {
+                    byte* s0 = bgra + y * stride;
+                    byte* s1 = s0 + stride;
+                    byte* y0 = yPlane + y * width;
+                    byte* y1 = y0 + width;
+                    byte* uv = uvPlane + (y >> 1) * width;
+
+                    for (int x = 0; x < width; x += 2)
+                    {
+                        int b00 = s0[0], g00 = s0[1], r00 = s0[2];
+                        int b01 = s0[4], g01 = s0[5], r01 = s0[6];
+                        int b10 = s1[0], g10 = s1[1], r10 = s1[2];
+                        int b11 = s1[4], g11 = s1[5], r11 = s1[6];
+
+                        y0[0] = ClampByte((77 * r00 + 150 * g00 + 29 * b00 + 128) >> 8);
+                        y0[1] = ClampByte((77 * r01 + 150 * g01 + 29 * b01 + 128) >> 8);
+                        y1[0] = ClampByte((77 * r10 + 150 * g10 + 29 * b10 + 128) >> 8);
+                        y1[1] = ClampByte((77 * r11 + 150 * g11 + 29 * b11 + 128) >> 8);
+
+                        int rAvg = (r00 + r01 + r10 + r11 + 2) >> 2;
+                        int gAvg = (g00 + g01 + g10 + g11 + 2) >> 2;
+                        int bAvg = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+                        uv[0] = ClampByte(((-43 * rAvg - 85 * gAvg + 128 * bAvg + 128) >> 8) + 128);
+                        uv[1] = ClampByte(((128 * rAvg - 107 * gAvg - 21 * bAvg + 128) >> 8) + 128);
+
+                        s0 += 8; s1 += 8; y0 += 2; y1 += 2; uv += 2;
                     }
                 }
             }
+            else
+            {
+                for (int y = 0; y < height; y += 2)
+                {
+                    byte* s0 = bgra + y * stride;
+                    byte* s1 = s0 + stride;
+                    byte* y0 = yPlane + y * width;
+                    byte* y1 = y0 + width;
+                    byte* uv = uvPlane + (y >> 1) * width;
+
+                    for (int x = 0; x < width; x += 2)
+                    {
+                        int b00 = s0[0], g00 = s0[1], r00 = s0[2];
+                        int b01 = s0[4], g01 = s0[5], r01 = s0[6];
+                        int b10 = s1[0], g10 = s1[1], r10 = s1[2];
+                        int b11 = s1[4], g11 = s1[5], r11 = s1[6];
+
+                        y0[0] = ClampByte(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
+                        y0[1] = ClampByte(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
+                        y1[0] = ClampByte(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
+                        y1[1] = ClampByte(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+
+                        int rAvg = (r00 + r01 + r10 + r11 + 2) >> 2;
+                        int gAvg = (g00 + g01 + g10 + g11 + 2) >> 2;
+                        int bAvg = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+                        uv[0] = ClampByte(((-38 * rAvg - 74 * gAvg + 112 * bAvg + 128) >> 8) + 128);
+                        uv[1] = ClampByte(((112 * rAvg - 94 * gAvg - 18 * bAvg + 128) >> 8) + 128);
+
+                        s0 += 8; s1 += 8; y0 += 2; y1 += 2; uv += 2;
+                    }
+                }
+            }
+        }
+
+        private static byte ClampByte(int v)
+        {
+            return (byte)(v < 0 ? 0 : (v > 255 ? 255 : v));
         }
 
         /// <summary>
@@ -452,17 +679,33 @@ namespace LcdFusion.Drivers.Common
             return blocks;
         }
 
-        public void Dispose()
+        private void ReleaseMftState()
         {
-            if (_disposed) return;
-            _disposed = true;
+            ReleaseReusableOutSample();
             if (_mft != null)
             {
-                try { _mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, IntPtr.Zero); } catch { }
                 try { _mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, IntPtr.Zero); } catch { }
+                try { _mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, IntPtr.Zero); } catch { }
                 try { Marshal.ReleaseComObject(_mft); } catch { }
                 _mft = null;
                 _codecApi = null;
+            }
+        }
+
+        public void Dispose()
+        {
+            DisposeInternal(true);
+            GC.SuppressFinalize(this);
+        }
+
+        private void DisposeInternal(bool disposing)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            ReleaseMftState();
+            if (disposing)
+            {
+                try { _outStream.Dispose(); } catch { }
             }
             if (_mfStarted)
             {
@@ -487,6 +730,32 @@ namespace LcdFusion.Drivers.Common
 
         [DllImport("mfplat.dll", ExactSpelling = true)]
         private static extern int MFCreateMemoryBuffer(int cbMaxLength, out IMFMediaBuffer ppBuffer);
+
+        [DllImport("mfplat.dll", ExactSpelling = true)]
+        private static extern int MFTEnumEx(
+            Guid guidCategory,
+            uint Flags,
+            ref MFT_REGISTER_TYPE_INFO pInputType,
+            ref MFT_REGISTER_TYPE_INFO pOutputType,
+            out IntPtr pppMFTActivate,
+            out uint pcMFTActivate);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MFT_REGISTER_TYPE_INFO
+        {
+            public Guid guidMajorType;
+            public Guid guidSubtype;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MFT_INPUT_STREAM_INFO
+        {
+            public long hnsMaxLatency;
+            public int dwFlags;
+            public int cbSize;
+            public int cbMaxLookahead;
+            public int cbAlignment;
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         private struct MFT_OUTPUT_STREAM_INFO
@@ -538,6 +807,44 @@ namespace LcdFusion.Drivers.Common
             [PreserveSig] int GetCount(out uint pcItems);
             [PreserveSig] int GetItemByIndex(uint unIndex, out Guid pguidKey, IntPtr pValue);
             [PreserveSig] int CopyAllItems(IMFAttributes pDest);
+        }
+
+        [ComImport, Guid("7fee9e9a-4a89-47a6-899c-b6a53a70fb67"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMFActivate : IMFAttributes
+        {
+            [PreserveSig] new int GetItem(ref Guid guidKey, IntPtr pValue);
+            [PreserveSig] new int GetItemType(ref Guid guidKey, out int pType);
+            [PreserveSig] new int CompareItem(ref Guid guidKey, IntPtr value, out bool pbResult);
+            [PreserveSig] new int Compare(IMFAttributes pTheirs, int matchType, out bool pbResult);
+            [PreserveSig] new int GetUINT32(ref Guid guidKey, out uint punValue);
+            [PreserveSig] new int GetUINT64(ref Guid guidKey, out ulong punValue);
+            [PreserveSig] new int GetDouble(ref Guid guidKey, out double pfValue);
+            [PreserveSig] new int GetGUID(ref Guid guidKey, out Guid pguidValue);
+            [PreserveSig] new int GetStringLength(ref Guid guidKey, out uint pcchLength);
+            [PreserveSig] new int GetString(ref Guid guidKey, IntPtr pwszValue, uint cchBufSize, out uint pcchLength);
+            [PreserveSig] new int GetAllocatedString(ref Guid guidKey, out IntPtr ppwszValue, out uint pcchLength);
+            [PreserveSig] new int GetBlobSize(ref Guid guidKey, out uint pcbBlobSize);
+            [PreserveSig] new int GetBlob(ref Guid guidKey, [Out] byte[] pBuf, uint cbBufSize, out uint pcbBlobSize);
+            [PreserveSig] new int GetAllocatedBlob(ref Guid guidKey, out IntPtr ppBuf, out uint pcbSize);
+            [PreserveSig] new int GetUnknown(ref Guid guidKey, ref Guid riid, out IntPtr ppv);
+            [PreserveSig] new int SetItem(ref Guid guidKey, IntPtr value);
+            [PreserveSig] new int DeleteItem(ref Guid guidKey);
+            [PreserveSig] new int DeleteAllItems();
+            [PreserveSig] new int SetUINT32([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, uint unValue);
+            [PreserveSig] new int SetUINT64([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, ulong unValue);
+            [PreserveSig] new int SetDouble([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, double fValue);
+            [PreserveSig] new int SetGUID([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, [In, MarshalAs(UnmanagedType.LPStruct)] Guid guidValue);
+            [PreserveSig] new int SetString([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, [MarshalAs(UnmanagedType.LPWStr)] string wszValue);
+            [PreserveSig] new int SetBlob([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, byte[] pBuf, uint cbBufSize);
+            [PreserveSig] new int SetUnknown([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, [MarshalAs(UnmanagedType.IUnknown)] object pUnknown);
+            [PreserveSig] new int LockStore();
+            [PreserveSig] new int UnlockStore();
+            [PreserveSig] new int GetCount(out uint pcItems);
+            [PreserveSig] new int GetItemByIndex(uint unIndex, out Guid pguidKey, IntPtr pValue);
+            [PreserveSig] new int CopyAllItems(IMFAttributes pDest);
+            [PreserveSig] int ActivateObject(ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out object ppv);
+            [PreserveSig] int ShutdownObject();
+            [PreserveSig] int DetachObject();
         }
 
         [ComImport, Guid("44ae0fa8-ea31-4109-8d2e-4cae4997c555"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -645,7 +952,7 @@ namespace LcdFusion.Drivers.Common
             [PreserveSig] int GetStreamLimits(out int pdwInputMinimum, out int pdwInputMaximum, out int pdwOutputMinimum, out int pdwOutputMaximum);
             [PreserveSig] int GetStreamCount(out int pcInputStreams, out int pcOutputStreams);
             [PreserveSig] int GetStreamIDs(int dwInputIDArraySize, [Out] int[] pdwInputIDs, int dwOutputIDArraySize, [Out] int[] pdwOutputIDs);
-            [PreserveSig] int GetInputStreamInfo(int dwInputStreamID, out MFT_OUTPUT_STREAM_INFO pStreamInfo);
+            [PreserveSig] int GetInputStreamInfo(int dwInputStreamID, out MFT_INPUT_STREAM_INFO pStreamInfo);
             [PreserveSig] int GetOutputStreamInfo(int dwOutputStreamID, out MFT_OUTPUT_STREAM_INFO pStreamInfo);
             [PreserveSig] int GetAttributes(out IMFAttributes pAttributes);
             [PreserveSig] int GetInputStreamAttributes(int dwInputStreamID, out IMFAttributes pAttributes);

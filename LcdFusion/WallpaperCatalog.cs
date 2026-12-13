@@ -3,8 +3,8 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Text.Json;
 using System.Text.RegularExpressions;
-using System.Web.Script.Serialization;
 
 namespace LcdFusion
 {
@@ -44,7 +44,7 @@ namespace LcdFusion
             double v = SnapValue(val);
             if (!Fraction || Precision <= 0)
                 return ((int)Math.Round(v, MidpointRounding.AwayFromZero)).ToString(CultureInfo.InvariantCulture);
-            string fmt = Precision == 1 ? "0.#" : (Precision == 2 ? "0.##" : "0.###");
+            string fmt = Precision == 1 ? "0.#" : (Precision == 2 ? "0.##" : (Precision == 3 ? "0.###" : "0.####"));
             return v.ToString(fmt, CultureInfo.InvariantCulture);
         }
     }
@@ -79,9 +79,50 @@ namespace LcdFusion
             new Regex("\"path\"\\s+\"([^\"]+)\"", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex HtmlTagRegex =
             new Regex("<[^>]+>", RegexOptions.Compiled);
+        private static readonly Regex MultiSpaceRegex =
+            new Regex(@"\s{2,}", RegexOptions.Compiled);
+
+        private static readonly object DiscoveryCacheLock = new object();
+        private static string _cachedSteamPath;
+        private static List<string> _cachedSteamRoots;
+        private static string _cachedAutoAssetsDir;
+        private static string _cachedAutoRendererExe;
+
+        private sealed class CachedWallpaperEntry
+        {
+            public long ProjectJsonTicks;
+            public WallpaperEntry Entry;
+        }
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, CachedWallpaperEntry> EntryCache =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, CachedWallpaperEntry>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly JsonDocumentOptions ProjectJsonOptions = new JsonDocumentOptions
+        {
+            CommentHandling = JsonCommentHandling.Skip,
+            AllowTrailingCommas = true
+        };
+
+        public static void InvalidateDiscoveryCache()
+        {
+            lock (DiscoveryCacheLock)
+            {
+                _cachedSteamPath = null;
+                _cachedSteamRoots = null;
+                _cachedAutoAssetsDir = null;
+                _cachedAutoRendererExe = null;
+            }
+            EntryCache.Clear();
+        }
 
         public static string DetectSteamPath()
         {
+            lock (DiscoveryCacheLock)
+            {
+                if (_cachedSteamPath != null) return _cachedSteamPath;
+            }
+
+            string found = "";
             string[] candidates =
             {
                 ReadRegistryString(Registry.CurrentUser, @"Software\Valve\Steam", "SteamPath"),
@@ -97,36 +138,48 @@ namespace LcdFusion
                 if (normalized.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                     normalized = Path.GetDirectoryName(normalized);
                 if (!string.IsNullOrEmpty(normalized) && Directory.Exists(normalized))
-                    return normalized;
+                {
+                    found = normalized;
+                    break;
+                }
             }
-            return "";
+
+            lock (DiscoveryCacheLock) { _cachedSteamPath = found; }
+            return found;
         }
 
         public static List<string> DetectSteamLibraryRoots()
         {
+            lock (DiscoveryCacheLock)
+            {
+                if (_cachedSteamRoots != null) return new List<string>(_cachedSteamRoots);
+            }
+
             var roots = new List<string>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             string steamPath = DetectSteamPath();
-            if (string.IsNullOrEmpty(steamPath)) return roots;
-
-            AddUniqueDir(roots, seen, steamPath);
-
-            string vdfPath = Path.Combine(steamPath, "steamapps", "libraryfolders.vdf");
-            if (File.Exists(vdfPath))
+            if (!string.IsNullOrEmpty(steamPath))
             {
-                try
+                AddUniqueDir(roots, seen, steamPath);
+
+                string vdfPath = Path.Combine(steamPath, "steamapps", "libraryfolders.vdf");
+                if (File.Exists(vdfPath))
                 {
-                    string text = File.ReadAllText(vdfPath);
-                    foreach (Match m in VdfPathRegex.Matches(text))
+                    try
                     {
-                        string lib = m.Groups[1].Value.Replace(@"\\", @"\").Replace('/', '\\').Trim();
-                        AddUniqueDir(roots, seen, lib);
+                        string text = File.ReadAllText(vdfPath);
+                        foreach (Match m in VdfPathRegex.Matches(text))
+                        {
+                            string lib = m.Groups[1].Value.Replace(@"\\", @"\").Replace('/', '\\').Trim();
+                            AddUniqueDir(roots, seen, lib);
+                        }
                     }
+                    catch { }
                 }
-                catch { }
             }
 
+            lock (DiscoveryCacheLock) { _cachedSteamRoots = new List<string>(roots); }
             return roots;
         }
 
@@ -135,19 +188,33 @@ namespace LcdFusion
             if (!string.IsNullOrWhiteSpace(configuredDir) && Directory.Exists(configuredDir))
                 return configuredDir.Trim();
 
+            lock (DiscoveryCacheLock)
+            {
+                if (_cachedAutoAssetsDir != null && (_cachedAutoAssetsDir.Length == 0 || Directory.Exists(_cachedAutoAssetsDir)))
+                    return _cachedAutoAssetsDir;
+            }
+
+            string found = "";
             foreach (string root in DetectSteamLibraryRoots())
             {
                 string assets = Path.Combine(root, "steamapps", "common", "wallpaper_engine", "assets");
-                if (Directory.Exists(assets)) return assets;
+                if (Directory.Exists(assets)) { found = assets; break; }
             }
 
-            return "";
+            lock (DiscoveryCacheLock) { _cachedAutoAssetsDir = found; }
+            return found;
         }
 
         public static string ResolveRendererExecutable(string configuredPath = null)
         {
             if (!string.IsNullOrWhiteSpace(configuredPath) && File.Exists(configuredPath))
                 return configuredPath.Trim();
+
+            lock (DiscoveryCacheLock)
+            {
+                if (!string.IsNullOrEmpty(_cachedAutoRendererExe) && File.Exists(_cachedAutoRendererExe))
+                    return _cachedAutoRendererExe;
+            }
 
             string baseDir = AppDomain.CurrentDomain.BaseDirectory ?? "";
             string[] candidates =
@@ -161,16 +228,18 @@ namespace LcdFusion
                 Path.GetFullPath(Path.Combine(baseDir, "..", "..", "tools", "wpe-renderer-mock", "bin", "Release", "wpe-renderer.exe")),
             };
 
+            string found = "";
             foreach (string path in candidates)
             {
                 try
                 {
-                    if (!string.IsNullOrEmpty(path) && File.Exists(path)) return path;
+                    if (!string.IsNullOrEmpty(path) && File.Exists(path)) { found = path; break; }
                 }
                 catch { }
             }
 
-            return "";
+            lock (DiscoveryCacheLock) { _cachedAutoRendererExe = found; }
+            return found;
         }
 
         public static List<WallpaperEntry> DiscoverWorkshopWallpapers()
@@ -212,6 +281,17 @@ namespace LcdFusion
             if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return null;
 
             string projectJson = Path.Combine(dir, "project.json");
+            bool hasProjectJson = File.Exists(projectJson);
+            long mtimeTicks = 0;
+            if (hasProjectJson)
+            {
+                try { mtimeTicks = File.GetLastWriteTimeUtc(projectJson).Ticks; } catch { }
+            }
+
+            CachedWallpaperEntry cached;
+            if (EntryCache.TryGetValue(dir, out cached) && cached.ProjectJsonTicks == mtimeTicks)
+                return cached.Entry;
+
             var entry = new WallpaperEntry
             {
                 Directory = dir,
@@ -220,29 +300,37 @@ namespace LcdFusion
                 Type = "scene"
             };
 
-            if (File.Exists(projectJson))
+            if (hasProjectJson)
             {
                 try
                 {
                     string json = File.ReadAllText(projectJson);
-                    var serializer = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
-                    var obj = serializer.DeserializeObject(json) as Dictionary<string, object>;
-                    if (obj != null)
+                    using (JsonDocument doc = JsonDocument.Parse(json, ProjectJsonOptions))
                     {
-                        string title = ReadJsonString(obj, "title");
-                        string type = ReadJsonString(obj, "type");
-                        string file = ReadJsonString(obj, "file");
-                        string preview = ReadJsonString(obj, "preview");
-
-                        if (!string.IsNullOrWhiteSpace(title)) entry.Title = title.Trim();
-                        if (!string.IsNullOrWhiteSpace(type)) entry.Type = type.Trim().ToLowerInvariant();
-                        if (!string.IsNullOrWhiteSpace(file)) entry.File = file.Trim();
-                        if (!string.IsNullOrWhiteSpace(preview))
+                        JsonElement root = doc.RootElement;
+                        if (root.ValueKind == JsonValueKind.Object)
                         {
-                            string candidate = Path.Combine(dir, preview.Replace('/', '\\'));
-                            if (File.Exists(candidate)) entry.PreviewPath = candidate;
+                            string title = ReadJsonString(root, "title");
+                            string type = ReadJsonString(root, "type");
+                            string file = ReadJsonString(root, "file");
+                            string preview = ReadJsonString(root, "preview");
+
+                            if (!string.IsNullOrWhiteSpace(title)) entry.Title = title.Trim();
+                            if (!string.IsNullOrWhiteSpace(type)) entry.Type = type.Trim().ToLowerInvariant();
+                            if (!string.IsNullOrWhiteSpace(file)) entry.File = file.Trim();
+                            if (!string.IsNullOrWhiteSpace(preview))
+                            {
+                                try
+                                {
+                                    string baseFull = Path.GetFullPath(dir).TrimEnd('\\', '/') + "\\";
+                                    string candidate = Path.GetFullPath(Path.Combine(dir, preview.Replace('/', '\\')));
+                                    if (candidate.StartsWith(baseFull, StringComparison.OrdinalIgnoreCase) && File.Exists(candidate))
+                                        entry.PreviewPath = candidate;
+                                }
+                                catch { }
+                            }
+                            ParseGeneralProperties(root, entry.Properties);
                         }
-                        ParseGeneralProperties(obj, entry.Properties);
                     }
                 }
                 catch { }
@@ -262,27 +350,25 @@ namespace LcdFusion
                 }
             }
 
+            if (EntryCache.Count >= 512) EntryCache.Clear();
+            EntryCache[dir] = new CachedWallpaperEntry { ProjectJsonTicks = mtimeTicks, Entry = entry };
             return entry;
         }
 
-        private static void ParseGeneralProperties(Dictionary<string, object> root, List<WallpaperPropertyDef> dest)
+        private static void ParseGeneralProperties(JsonElement root, List<WallpaperPropertyDef> dest)
         {
-            if (root == null || dest == null) return;
-            object genObj;
-            if (!TryGetIgnoreCase(root, "general", out genObj)) return;
-            var gen = genObj as Dictionary<string, object>;
-            if (gen == null) return;
+            if (root.ValueKind != JsonValueKind.Object || dest == null) return;
+            JsonElement gen;
+            if (!TryGetPropertyIgnoreCase(root, "general", out gen) || gen.ValueKind != JsonValueKind.Object) return;
 
-            object propsObj;
-            if (!TryGetIgnoreCase(gen, "properties", out propsObj)) return;
-            var props = propsObj as Dictionary<string, object>;
-            if (props == null) return;
+            JsonElement props;
+            if (!TryGetPropertyIgnoreCase(gen, "properties", out props) || props.ValueKind != JsonValueKind.Object) return;
 
             int fallbackOrder = 1000;
-            foreach (KeyValuePair<string, object> kv in props)
+            foreach (JsonProperty kv in props.EnumerateObject())
             {
-                var p = kv.Value as Dictionary<string, object>;
-                if (p == null) continue;
+                JsonElement p = kv.Value;
+                if (p.ValueKind != JsonValueKind.Object) continue;
 
                 string type = ReadJsonString(p, "type").Trim().ToLowerInvariant();
                 if (type != "slider" && type != "bool" && type != "color" && type != "combo" && type != "textinput")
@@ -290,11 +376,11 @@ namespace LcdFusion
 
                 string rawText = ReadJsonString(p, "text");
                 string cleanLabel = StripHtml(rawText);
-                if (string.IsNullOrWhiteSpace(cleanLabel)) cleanLabel = kv.Key;
+                if (string.IsNullOrWhiteSpace(cleanLabel)) cleanLabel = kv.Name;
 
                 var def = new WallpaperPropertyDef
                 {
-                    Key = kv.Key,
+                    Key = kv.Name,
                     Label = cleanLabel,
                     Type = type,
                     DefaultValue = ReadJsonScalar(p, "value"),
@@ -351,21 +437,16 @@ namespace LcdFusion
                 }
                 else if (type == "combo")
                 {
-                    object optsObj;
-                    if (TryGetIgnoreCase(p, "options", out optsObj))
+                    JsonElement optsEl;
+                    if (TryGetPropertyIgnoreCase(p, "options", out optsEl) && optsEl.ValueKind == JsonValueKind.Array)
                     {
-                        var arr = optsObj as object[];
-                        if (arr != null)
+                        foreach (JsonElement item in optsEl.EnumerateArray())
                         {
-                            foreach (object item in arr)
-                            {
-                                var od = item as Dictionary<string, object>;
-                                if (od == null) continue;
-                                string ol = StripHtml(ReadJsonString(od, "label"));
-                                string ov = ReadJsonScalar(od, "value");
-                                if (string.IsNullOrWhiteSpace(ol)) ol = ov;
-                                def.Options.Add(new WallpaperPropertyOption { Label = ol, Value = ov });
-                            }
+                            if (item.ValueKind != JsonValueKind.Object) continue;
+                            string ol = StripHtml(ReadJsonString(item, "label"));
+                            string ov = ReadJsonScalar(item, "value");
+                            if (string.IsNullOrWhiteSpace(ol)) ol = ov;
+                            def.Options.Add(new WallpaperPropertyOption { Label = ol, Value = ov });
                         }
                     }
                 }
@@ -429,66 +510,101 @@ namespace LcdFusion
         {
             if (string.IsNullOrWhiteSpace(raw)) return "";
             string s = HtmlTagRegex.Replace(raw, " ").Trim();
-            while (s.Contains("  ")) s = s.Replace("  ", " ");
-            return s;
+            return MultiSpaceRegex.Replace(s, " ");
         }
 
-        private static bool TryGetIgnoreCase(Dictionary<string, object> dict, string key, out object val)
+        private static bool TryGetPropertyIgnoreCase(JsonElement obj, string key, out JsonElement val)
         {
-            if (dict.TryGetValue(key, out val)) return true;
-            foreach (KeyValuePair<string, object> kv in dict)
+            if (obj.ValueKind != JsonValueKind.Object)
             {
-                if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase))
+                val = default;
+                return false;
+            }
+            if (obj.TryGetProperty(key, out val))
+                return true;
+            foreach (JsonProperty prop in obj.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, key, StringComparison.OrdinalIgnoreCase))
                 {
-                    val = kv.Value;
+                    val = prop.Value;
                     return true;
                 }
             }
-            val = null;
+            val = default;
             return false;
         }
 
-        private static string ReadJsonScalar(Dictionary<string, object> dict, string key)
+        private static string ReadJsonScalar(JsonElement obj, string key)
         {
-            object val;
-            if (!TryGetIgnoreCase(dict, key, out val) || val == null) return "";
-            if (val is bool) return ((bool)val) ? "true" : "false";
-            if (val is IFormattable) return ((IFormattable)val).ToString(null, CultureInfo.InvariantCulture);
-            return Convert.ToString(val) ?? "";
+            JsonElement val;
+            if (!TryGetPropertyIgnoreCase(obj, key, out val)) return "";
+            switch (val.ValueKind)
+            {
+                case JsonValueKind.String: return val.GetString() ?? "";
+                case JsonValueKind.True: return "true";
+                case JsonValueKind.False: return "false";
+                case JsonValueKind.Number: return val.GetRawText();
+                default: return "";
+            }
         }
 
-        private static bool TryReadJsonBool(Dictionary<string, object> dict, string key, out bool result)
+        private static bool TryReadJsonBool(JsonElement obj, string key, out bool result)
         {
-            object val;
-            if (TryGetIgnoreCase(dict, key, out val) && val != null)
+            JsonElement val;
+            if (TryGetPropertyIgnoreCase(obj, key, out val))
             {
-                if (val is bool) { result = (bool)val; return true; }
-                string s = Convert.ToString(val);
-                if (string.Equals(s, "true", StringComparison.OrdinalIgnoreCase) || s == "1") { result = true; return true; }
-                if (string.Equals(s, "false", StringComparison.OrdinalIgnoreCase) || s == "0") { result = false; return true; }
+                if (val.ValueKind == JsonValueKind.True) { result = true; return true; }
+                if (val.ValueKind == JsonValueKind.False) { result = false; return true; }
+                if (val.ValueKind == JsonValueKind.Number)
+                {
+                    int iv;
+                    if (val.TryGetInt32(out iv))
+                    {
+                        if (iv == 1) { result = true; return true; }
+                        if (iv == 0) { result = false; return true; }
+                    }
+                }
+                else if (val.ValueKind == JsonValueKind.String)
+                {
+                    string s = val.GetString();
+                    if (string.Equals(s, "true", StringComparison.OrdinalIgnoreCase) || s == "1") { result = true; return true; }
+                    if (string.Equals(s, "false", StringComparison.OrdinalIgnoreCase) || s == "0") { result = false; return true; }
+                }
             }
             result = false;
             return false;
         }
 
-        private static double ReadJsonDouble(Dictionary<string, object> dict, string key, double fallback)
+        private static double ReadJsonDouble(JsonElement obj, string key, double fallback)
         {
-            object val;
-            if (!TryGetIgnoreCase(dict, key, out val) || val == null) return fallback;
-            try { return Convert.ToDouble(val, CultureInfo.InvariantCulture); }
-            catch { return fallback; }
+            JsonElement val;
+            if (!TryGetPropertyIgnoreCase(obj, key, out val)) return fallback;
+            if (val.ValueKind == JsonValueKind.Number)
+            {
+                double d;
+                if (val.TryGetDouble(out d)) return d;
+            }
+            else if (val.ValueKind == JsonValueKind.String)
+            {
+                double d;
+                if (double.TryParse(val.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out d))
+                    return d;
+            }
+            return fallback;
         }
 
-        private static string ReadJsonString(Dictionary<string, object> dict, string key)
+        private static string ReadJsonString(JsonElement obj, string key)
         {
-            object val;
-            if (dict.TryGetValue(key, out val) && val != null) return Convert.ToString(val);
-            foreach (KeyValuePair<string, object> kv in dict)
+            JsonElement val;
+            if (!TryGetPropertyIgnoreCase(obj, key, out val)) return "";
+            switch (val.ValueKind)
             {
-                if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase) && kv.Value != null)
-                    return Convert.ToString(kv.Value);
+                case JsonValueKind.String: return val.GetString() ?? "";
+                case JsonValueKind.True: return "true";
+                case JsonValueKind.False: return "false";
+                case JsonValueKind.Number: return val.GetRawText();
+                default: return "";
             }
-            return "";
         }
 
         private static string ReadRegistryString(RegistryKey hive, string subKey, string valueName)

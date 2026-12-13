@@ -18,14 +18,34 @@ namespace LcdFusion.UI
             public Border Root;
             public TextBlock Title;
             public UiIcons.LedDotButton LedBtn;
+            public Border BezelShadow;
             public Border Bezel;
             public Image PreviewImg;
+            public Grid PowerOffMask;
+            public Border PowerOffBadge;
+            public TextBlock PowerOffLabel;
             public Button RepairBtn;
             public ScreenViewModel Model;
             public double LastBezelW = -1;
             public double LastBezelH = -1;
             public double LastBezelRadius = -1;
             public bool LastBezelRoundMask;
+        }
+
+        private static readonly DropShadowEffect SharedCardBezelShadow = CreateFrozenCardShadow();
+
+        private static DropShadowEffect CreateFrozenCardShadow()
+        {
+            var eff = new DropShadowEffect
+            {
+                Color = Colors.Black,
+                BlurRadius = 22,
+                ShadowDepth = 6,
+                Direction = 270,
+                Opacity = 0.55
+            };
+            eff.Freeze();
+            return eff;
         }
 
         private readonly ScrollViewer _scroll;
@@ -37,6 +57,8 @@ namespace LcdFusion.UI
         private string _lastVisibleKeysSig = "";
         private double _lastStageW = 900.0;
         private double _lastStageH = 560.0;
+        private double _lastMeasuredW = -1;
+        private double _lastMeasuredH = -1;
 
         public event Action<string> PowerToggled;
         public event Action<string> EditClicked;
@@ -96,6 +118,7 @@ namespace LcdFusion.UI
             Children.Add(_emptyPanel);
 
             SizeChanged += OnStageSizeChanged;
+            Loaded += delegate { UpdateGridLayoutAndBezels(); };
         }
 
         protected override Size MeasureOverride(Size constraint)
@@ -107,14 +130,14 @@ namespace LcdFusion.UI
                 ? constraint.Height
                 : EffectiveStageHeight();
 
-            if (w > 100 && h > 100)
+            if (w > 100 && h > 100 && (Math.Abs(w - _lastMeasuredW) > 0.5 || Math.Abs(h - _lastMeasuredH) > 0.5))
             {
+                _lastMeasuredW = w;
+                _lastMeasuredH = h;
                 _lastStageW = w;
                 _lastStageH = h;
                 if (_cards.Count > 0)
-                {
                     ApplyCardLayoutMetrics(w, h);
-                }
             }
             return base.MeasureOverride(constraint);
         }
@@ -190,6 +213,8 @@ namespace LcdFusion.UI
 
         private void ApplyCardLayoutMetrics(double stageW, double stageH)
         {
+            _lastMeasuredW = stageW;
+            _lastMeasuredH = stageH;
             int cols;
             double cardH, maxW, maxH, gridMaxW;
             ComputeCardMetrics(stageW, stageH, out cols, out cardH, out maxW, out maxH, out gridMaxW);
@@ -210,6 +235,7 @@ namespace LcdFusion.UI
 
         private void UpdateGridLayoutAndBezels()
         {
+            if (_cards.Count == 0) return;
             ApplyCardLayoutMetrics(EffectiveStageWidth(), EffectiveStageHeight());
         }
 
@@ -295,6 +321,8 @@ namespace LcdFusion.UI
 
             if (structureChanged)
             {
+                _lastMeasuredW = -1;
+                _lastMeasuredH = -1;
                 _cards.Clear();
                 _grid.Children.Clear();
                 for (int i = 0; i < screens.Count; i++)
@@ -380,7 +408,7 @@ namespace LcdFusion.UI
             layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            // Top Corners: Left = Screen Name ONLY (no resolution!) | Right = Green/Red LED dot
+            // Top Corners: Left = Screen Name ONLY | Right = Green/Red LED dot
             var topRow = new Grid();
             topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -412,15 +440,34 @@ namespace LcdFusion.UI
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 6, 0, 10)
             };
+
+            // Sibling cached shadow layer decoupled from the live 30fps preview Image so WPF never re-runs
+            // DropShadowEffect blur shaders on every preview frame update.
+            var bezelShadow = new Border
+            {
+                IsHitTestVisible = false,
+                CacheMode = new BitmapCache(),
+                Effect = SharedCardBezelShadow
+            };
+            bezelShadow.SetResourceReference(Border.BackgroundProperty, "BezelBg");
+            previewHost.Children.Add(bezelShadow);
+
             var previewImg = new Image
             {
                 Stretch = Stretch.UniformToFill,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
                 SnapsToDevicePixels = true
             };
-            RenderOptions.SetBitmapScalingMode(previewImg, BitmapScalingMode.HighQuality);
+            RenderOptions.SetBitmapScalingMode(previewImg, BitmapScalingMode.Linear);
 
             var bezelContent = new Grid { ClipToBounds = true };
             bezelContent.Children.Add(previewImg);
+
+            Border powerOffBadge;
+            TextBlock powerOffLabel;
+            Grid powerOffMask = UiIcons.CreatePowerOffMask(compact: true, out powerOffBadge, out powerOffLabel);
+            bezelContent.Children.Add(powerOffMask);
 
             var repairBtn = new Button
             {
@@ -435,15 +482,7 @@ namespace LcdFusion.UI
             {
                 BorderThickness = new Thickness(2),
                 Cursor = Cursors.Hand,
-                Child = bezelContent,
-                Effect = new DropShadowEffect
-                {
-                    Color = Colors.Black,
-                    BlurRadius = 22,
-                    ShadowDepth = 6,
-                    Direction = 270,
-                    Opacity = 0.55
-                }
+                Child = bezelContent
             };
             bezel.SetResourceReference(Border.BackgroundProperty, "BezelBg");
             bezel.SetResourceReference(Border.BorderBrushProperty, "BezelBorder");
@@ -467,8 +506,12 @@ namespace LcdFusion.UI
                 Root = cardBorder,
                 Title = titleText,
                 LedBtn = ledBtn,
+                BezelShadow = bezelShadow,
                 Bezel = bezel,
                 PreviewImg = previewImg,
+                PowerOffMask = powerOffMask,
+                PowerOffBadge = powerOffBadge,
+                PowerOffLabel = powerOffLabel,
                 RepairBtn = repairBtn,
                 Model = vm
             };
@@ -521,9 +564,14 @@ namespace LcdFusion.UI
             cv.LastBezelRadius = radius;
             cv.LastBezelRoundMask = vm.RoundMask;
 
+            var corner = new CornerRadius(radius);
+            cv.BezelShadow.Width = bw;
+            cv.BezelShadow.Height = bh;
+            cv.BezelShadow.CornerRadius = corner;
+
             cv.Bezel.Width = bw;
             cv.Bezel.Height = bh;
-            cv.Bezel.CornerRadius = new CornerRadius(radius);
+            cv.Bezel.CornerRadius = corner;
 
             double innerW = Math.Max(1, bw - 4);
             double innerH = Math.Max(1, bh - 4);
@@ -544,29 +592,40 @@ namespace LcdFusion.UI
             ScreenViewModel vm = cv.Model;
             if (vm == null) return;
 
-            cv.Title.Text = vm.ShortName;
+            if (!string.Equals(cv.Title.Text, vm.ShortName, StringComparison.Ordinal))
+                cv.Title.Text = vm.ShortName;
             cv.LedBtn.SetPoweredOn(vm.IsPoweredOn);
 
             UpdateCardBezel(cv, maxW, maxH);
 
-            cv.PreviewImg.Visibility = vm.IsPoweredOn ? Visibility.Visible : Visibility.Collapsed;
-            if (vm.IsPoweredOn && vm.PreviewBitmap != null && cv.PreviewImg.Source != vm.PreviewBitmap)
+            if (cv.PreviewImg.Visibility != Visibility.Visible)
+                cv.PreviewImg.Visibility = Visibility.Visible;
+            if (vm.PreviewBitmap != null && cv.PreviewImg.Source != vm.PreviewBitmap)
                 cv.PreviewImg.Source = vm.PreviewBitmap;
 
+            bool hasRepair = false;
             if (vm.NeedsWinUsbBind)
             {
                 cv.RepairBtn.Content = Loc.T("card.bindDriver");
                 cv.RepairBtn.Visibility = Visibility.Visible;
+                hasRepair = true;
             }
             else if (!string.IsNullOrEmpty(vm.VendorConflictText))
             {
                 cv.RepairBtn.Content = Loc.T("card.releaseBusy");
                 cv.RepairBtn.Visibility = Visibility.Visible;
+                hasRepair = true;
             }
             else
             {
                 cv.RepairBtn.Visibility = Visibility.Collapsed;
             }
+
+            cv.PowerOffMask.Visibility = vm.IsPoweredOn ? Visibility.Collapsed : Visibility.Visible;
+            cv.PowerOffBadge.Visibility = hasRepair ? Visibility.Collapsed : Visibility.Visible;
+            string offText = Loc.T("tip.powerOff");
+            if (!string.Equals(cv.PowerOffLabel.Text, offText, StringComparison.Ordinal))
+                cv.PowerOffLabel.Text = offText;
         }
     }
 }

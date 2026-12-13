@@ -132,19 +132,26 @@ namespace LcdFusion.Drivers.Usb
 
             if (!_jpegOnly)
             {
+                bool encoderReady = false;
                 try
                 {
                     _h264 = new MfH264Encoder(NativeWidth, NativeHeight, fps: 50, bitrateBps: 10000000, fullRange: _fullRangeYuv);
+                    encoderReady = true;
+                }
+                catch
+                {
+                    // Fallback gracefully to JPEG mode only if Media Foundation MFT is unavailable.
+                    if (_h264 != null) { _h264.Dispose(); _h264 = null; }
+                    _videoModeActive = false;
+                }
+
+                if (encoderReady)
+                {
+                    // Let USB I/O errors propagate cleanly so transient glitches reconnect in H.264 instead of silently degrading to JPEG.
                     InitVideoSequenceLocked();
                     _videoModeActive = true;
                     _initialized = true;
                     return;
-                }
-                catch
-                {
-                    // Fallback gracefully to JPEG mode if Media Foundation MFT is unavailable.
-                    if (_h264 != null) { _h264.Dispose(); _h264 = null; }
-                    _videoModeActive = false;
                 }
             }
 
@@ -161,11 +168,9 @@ namespace LcdFusion.Drivers.Usb
             TurzxPacketTransport.SendCommand(_usb, CmdPlay, clipName);
             TurzxPacketTransport.SendCommand(_usb, CmdStopPlay);
             TurzxPacketTransport.SendCommand(_usb, CmdPrepareVideo);
-            SendBrightnessLocked(_brightness);
-
             byte[] clearPng = ImageEncoders.CreateTransparentRgbaPng(NativeWidth, NativeHeight);
             TurzxPacketTransport.SendCommand(_usb, CmdPng, TurzxPacketTransport.PutU32Le((uint)clearPng.Length), clearPng);
-            TurzxPacketTransport.SendCommand(_usb, CmdSetFps, TurzxPacketTransport.PutU32Le(60));
+            TurzxPacketTransport.SendCommand(_usb, CmdSetFps, TurzxPacketTransport.PutU32Le(50));
             TurzxPacketTransport.SendCommand(_usb, CmdSetBlockSize, TurzxPacketTransport.PutU32Le(MaxH264BlockSize));
             _blocksSent = 0;
             _consecutiveQueueStalls = 0;

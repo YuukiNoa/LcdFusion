@@ -6,7 +6,7 @@ namespace LcdFusion.Drivers.Common
 {
     /// <summary>
     /// Native Windows HID transport powered by HidSharp (uses Windows in-box hidusb.sys; no Zadig required).
-    /// Transparently handles Report ID 0x00 prefixing and stripping.
+    /// Reuses TX/RX report buffers under _ioLock to eliminate per-report allocations (6,000+/sec).
     /// </summary>
     internal sealed class WinHidTransport : IHidTransport
     {
@@ -14,21 +14,31 @@ namespace LcdFusion.Drivers.Common
         private HidStream _stream;
         private int _outputReportLen;
         private int _inputReportLen;
-        private bool _disposed;
+        private int _featureReportLen;
+        private byte[] _txBuf;
+        private byte[] _rxBuf;
+        private byte[] _featBuf;
+        private volatile bool _disposed;
 
         public bool IsOpen
         {
-            get { return !_disposed && _stream != null; }
+            get
+            {
+                HidStream s = _stream;
+                return !_disposed && s != null;
+            }
         }
 
         public int OutputReportLength { get { return _outputReportLen; } }
         public int InputReportLength { get { return _inputReportLen; } }
 
-        public static WinHidTransport Open(ushort vid, ushort pid, int minOutputBytes = 0, string productContains = null)
+        public static WinHidTransport Open(ushort vid, ushort pid, int minOutputBytes = 0, string productContains = null, string serialNumber = null)
         {
             HidDevice selected = null;
+            HidDevice fallback = null;
             foreach (HidDevice dev in DeviceList.Local.GetHidDevices(vid, pid))
             {
+                // HidSharp's GetMaxOutputReportLength includes the 1-byte Report ID prefix.
                 if (minOutputBytes > 0 && dev.GetMaxOutputReportLength() < minOutputBytes)
                     continue;
                 if (!string.IsNullOrEmpty(productContains))
@@ -38,10 +48,23 @@ namespace LcdFusion.Drivers.Common
                     if (prod.IndexOf(productContains, StringComparison.OrdinalIgnoreCase) < 0)
                         continue;
                 }
+                if (!string.IsNullOrEmpty(serialNumber))
+                {
+                    string sn = "";
+                    try { sn = dev.GetSerialNumber() ?? ""; } catch { }
+                    if (string.Equals(sn, serialNumber, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selected = dev;
+                        break;
+                    }
+                    if (fallback == null) fallback = dev;
+                    continue;
+                }
                 selected = dev;
                 break;
             }
 
+            if (selected == null) selected = fallback;
             if (selected == null)
                 throw new IOException(string.Format("HID device {0:X4}:{1:X4} not found.", vid, pid));
 
@@ -49,11 +72,18 @@ namespace LcdFusion.Drivers.Common
             if (!selected.TryOpen(out stream) || stream == null)
                 throw new IOException(string.Format("Failed to open HID device {0:X4}:{1:X4}.", vid, pid));
 
+            int outLen = selected.GetMaxOutputReportLength();
+            int inLen = selected.GetMaxInputReportLength();
+            int featLen = selected.GetMaxFeatureReportLength();
             return new WinHidTransport
             {
                 _stream = stream,
-                _outputReportLen = selected.GetMaxOutputReportLength(),
-                _inputReportLen = selected.GetMaxInputReportLength()
+                _outputReportLen = outLen,
+                _inputReportLen = inLen,
+                _featureReportLen = featLen,
+                _txBuf = new byte[Math.Max(outLen, 65)],
+                _rxBuf = new byte[Math.Max(inLen, 65)],
+                _featBuf = new byte[Math.Max(featLen, 65)]
             };
         }
 
@@ -64,12 +94,15 @@ namespace LcdFusion.Drivers.Common
             {
                 EnsureOpen();
                 _stream.WriteTimeout = timeoutMs;
-                int reportSize = Math.Max(_outputReportLen, length + 1);
-                byte[] report = new byte[reportSize];
-                report[0] = 0x00; // Report ID 0 for devices without explicit report IDs
+                int reportSize = _outputReportLen > 0 ? _outputReportLen : (length + 1);
+                if (_txBuf == null || _txBuf.Length < reportSize)
+                    _txBuf = new byte[reportSize];
+                Array.Clear(_txBuf, 0, reportSize);
+                _txBuf[0] = 0x00; // Report ID 0 for devices without explicit report IDs
                 int copy = Math.Min(length, reportSize - 1);
-                Buffer.BlockCopy(payload, offset, report, 1, copy);
-                _stream.Write(report, 0, reportSize);
+                if (copy > 0)
+                    Buffer.BlockCopy(payload, offset, _txBuf, 1, copy);
+                _stream.Write(_txBuf, 0, reportSize);
             }
         }
 
@@ -80,12 +113,13 @@ namespace LcdFusion.Drivers.Common
             {
                 EnsureOpen();
                 _stream.ReadTimeout = timeoutMs;
-                int rawLen = Math.Max(_inputReportLen, length + 1);
-                byte[] raw = new byte[rawLen];
+                int rawLen = _inputReportLen > 0 ? _inputReportLen : (length + 1);
+                if (_rxBuf == null || _rxBuf.Length < rawLen)
+                    _rxBuf = new byte[rawLen];
                 int n;
                 try
                 {
-                    n = _stream.Read(raw, 0, rawLen);
+                    n = _stream.Read(_rxBuf, 0, rawLen);
                 }
                 catch (TimeoutException)
                 {
@@ -93,7 +127,7 @@ namespace LcdFusion.Drivers.Common
                 }
                 if (n <= 1) return 0;
                 int payloadLen = Math.Min(n - 1, length);
-                Buffer.BlockCopy(raw, 1, buffer, offset, payloadLen);
+                Buffer.BlockCopy(_rxBuf, 1, buffer, offset, payloadLen);
                 return payloadLen;
             }
         }
@@ -104,10 +138,15 @@ namespace LcdFusion.Drivers.Common
             lock (_ioLock)
             {
                 EnsureOpen();
-                byte[] buf = new byte[length + 1];
-                buf[0] = 0x00;
-                Buffer.BlockCopy(report, 0, buf, 1, length);
-                _stream.SetFeature(buf);
+                int featSize = _featureReportLen > 0 ? _featureReportLen : (length + 1);
+                if (_featBuf == null || _featBuf.Length != featSize)
+                    _featBuf = new byte[featSize];
+                Array.Clear(_featBuf, 0, featSize);
+                _featBuf[0] = 0x00;
+                int copy = Math.Min(length, featSize - 1);
+                if (copy > 0)
+                    Buffer.BlockCopy(report, 0, _featBuf, 1, copy);
+                _stream.SetFeature(_featBuf);
             }
         }
 
@@ -117,11 +156,14 @@ namespace LcdFusion.Drivers.Common
             lock (_ioLock)
             {
                 EnsureOpen();
-                byte[] buf = new byte[length + 1];
-                buf[0] = 0x00;
-                _stream.GetFeature(buf);
-                int copy = Math.Min(length, buf.Length - 1);
-                Buffer.BlockCopy(buf, 1, buffer, 0, copy);
+                int featSize = _featureReportLen > 0 ? _featureReportLen : (length + 1);
+                if (_featBuf == null || _featBuf.Length != featSize)
+                    _featBuf = new byte[featSize];
+                Array.Clear(_featBuf, 0, featSize);
+                _featBuf[0] = 0x00;
+                _stream.GetFeature(_featBuf);
+                int copy = Math.Min(length, featSize - 1);
+                Buffer.BlockCopy(_featBuf, 1, buffer, 0, copy);
                 return copy;
             }
         }

@@ -1,6 +1,6 @@
 name: CI build check
 
-# Validates that the SDK-style project builds and packages with `dotnet`.
+# Validates that the SDK-style solution builds, passes all automated tests, and packages cleanly.
 # Acts as a pull-request gate (no release side effects).
 on:
   pull_request:
@@ -8,9 +8,11 @@ on:
       - 'Directory.Build.props'
       - 'LcdFusion.slnx'
       - 'LcdFusion/**'
+      - 'LcdFusion.Tests/**'
       - 'protocol/**'
       - 'tools/**'
       - 'pack.ps1'
+      - '.github/workflows/**'
   workflow_dispatch:
 
 permissions:
@@ -22,18 +24,30 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # 8.0.x provides the net8.0-windows Desktop Runtime for LcdFusion.Tests.exe & wpe-renderer.exe;
+      # 9.0.x provides .slnx solution format support (requires .NET SDK >= 9.0.200).
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '9.0.x'
+          dotnet-version: |
+            8.0.x
+            9.0.x
 
-      - name: Validate solution
+      - name: Build solution
         run: dotnet build LcdFusion.slnx -c Release
 
-      - name: Build & package
+      - name: Run automated tests
+        shell: pwsh
+        run: |
+          & ".\LcdFusion.Tests\bin\Release\LcdFusion.Tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build & package portable
         shell: pwsh
         run: ./pack.ps1 -Version 0.0.0-ci
 
       - uses: actions/upload-artifact@v4
         with:
           name: portable
-          path: LcdFusion-0.0.0-ci-portable.zip
+          path: |
+            LcdFusion-0.0.0-ci-portable.zip
+            LcdFusion-0.0.0-ci-portable.zip.sha256

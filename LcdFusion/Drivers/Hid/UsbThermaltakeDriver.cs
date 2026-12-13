@@ -67,16 +67,18 @@ namespace LcdFusion.Drivers.Hid
                           "Content-Length:" + Encoding.UTF8.GetByteCount(body) + "\r\n\r\n" +
                           body;
             byte[] textBytes = Encoding.UTF8.GetBytes(text);
-            int totalLen = textBytes.Length + 5;
+            int copyLen = Math.Min(textBytes.Length, ReportSize - 6);
+            int totalLen = copyLen + 5;
             byte[] report = new byte[ReportSize];
             report[0] = 0x5A;
             report[1] = 0x00;
             report[2] = (byte)(totalLen & 0xFF);
-            Buffer.BlockCopy(textBytes, 0, report, 3, Math.Min(textBytes.Length, ReportSize - 6));
+            if (copyLen > 0)
+                Buffer.BlockCopy(textBytes, 0, report, 3, copyLen);
 
             int sum = 0;
-            for (int i = 0; i < 3 + textBytes.Length; i++) sum += report[i];
-            int endIdx = 3 + textBytes.Length;
+            for (int i = 0; i < 3 + copyLen; i++) sum += report[i];
+            int endIdx = 3 + copyLen;
             report[endIdx] = (byte)(sum & 0xFF);
             report[endIdx + 1] = 0x5A;
             report[endIdx + 2] = 0x00;

@@ -21,7 +21,7 @@ LCD Fusion talks directly to the USB displays found on **Valkyrie** (Myth.Cool /
 - **Multi‑screen gallery & Focus Edit Mode** — ultra‑minimalist dark gallery overview with live screen previews, green/red power LED dots, adaptive full‑stage card sizing for 1–2 screens, and vertical scrolling for 3+ screens. Click any screen to enter **Focus Edit Mode** with animated transitions, 90° rotation, circular waterblock mask preview, drag‑to‑pan / scroll‑to‑zoom, and a slide‑in right drawer.
 - **Built‑in dashboards & rich backgrounds** — choose from **4 built‑in adaptive hardware telemetry dashboards** (*Glacier Dual Ring*, *Minimal Swiss Typography*, *Cyber HUD*, *Zen Clock*) with customizable accent colors, or use static images, animated GIFs, and **Wallpaper Engine dynamic wallpapers (`scene`, `video`, `web`)** with `Fit` / `Fill` / `Stretch` and live pan/zoom transforms.
 - **Settings drawer & power / iGPU optimization** — slide‑in **Settings** drawer supporting **Render GPU selection** on multi‑GPU PCs (Vulkan / WebView2 / Media Foundation), **PC display‑off behavior** (`Run normally`, `Pause` closing the wallpaper renderer to 0% GPU/VRAM while keeping the last frozen frame on every LCD, or `Stop`, with auto‑resume on wake), and live‑applied **wallpaper FPS cap (`Default / 24 / 20 / 15 / 10 FPS`)** & **render resolution scaling (`100% / 75% / 60% / 50%`)**.
-- **Valkyrie multi‑panel & BoWei support** — automatic/manual Valkyrie panel timing selection (`360×960`, `320×240`), plus native BoWei (`Vk-Copl-08`) `480×480` streaming with brightness control.
+- **Unified driver pipeline** — all 19 supported USB, HID, and serial display protocols (including Valkyrie MS9132 multi-panel, BoWei `Vk-Copl-08` `480×480` with software brightness, and Thermalright Trofeo Vision) run through a single `ILcdDriver` + `AsyncDriverHost` pipeline with automatic resolution detection, hardware keepalive/refresh, and clean hot-plug lifecycle.
 - **Live sensors, self‑contained & smoothed** — reads CPU/GPU/RAM metrics via the bundled [LibreHardwareMonitorLib](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (with HWiNFO shared memory and WMI fallbacks); applies **3‑sample median + EMA smoothing** to eliminate instantaneous CPU boost spikes and pushes synchronized `1500 ms` snapshots to both built‑in dashboards and Wallpaper Engine `web` wallpapers (`window.lcdFusionSensors`).
 - **Silent auto‑save & session restore** — all edits auto‑save seamlessly (debounced) to `%APPDATA%\LcdFusion\last-session.xml` and restore automatically on next launch.
 - **Streaming on by default**, remembered per session.
@@ -58,7 +58,7 @@ When `LcdFusion.exe` runs elevated under UAC (High Integrity), it automatically 
 ## Requirements
 
 - Windows 10 / 11 (**x64**).
-- .NET Framework 4.8 (ships with Windows 10/11).
+- **.NET 8 Desktop Runtime (x64)** — required for the default framework-dependent portable build (~6–10 MB); Windows displays an official one-click download prompt if it is not installed. Alternatively, build a self-contained portable package via `./pack.ps1 -SelfContained` (~70 MB, bundles the .NET 8 runtime with zero prerequisites).
 - **Administrator rights & PawnIO driver**: the app requests elevation (UAC). LibreHardwareMonitorLib 0.9.6+ uses the signed [PawnIO](https://pawnio.eu/) kernel driver (replacing WinRing0 to avoid Windows Defender false positives) to read CPU temperatures/power (e.g., Ryzen Tctl/Tdie). Install PawnIO once if CPU temperature is missing; GPU temperature works without it.
 - The display interface must be bound to a generic USB driver:
   - **BoWei** (`374A:A005`) uses in‑box **WinUSB**.
@@ -69,13 +69,19 @@ When `LcdFusion.exe` runs elevated under UAC (High Integrity), it automatically 
 
 ## Run
 
-Build it (below) and run `LcdFusion\bin\Release\LcdFusion.exe` (or `Debug`). Keep these next to the exe:
+Build it (below) and run `LcdFusion\bin\Release\LcdFusion.exe` (or `Debug`). Keep the published runtime and dependency files next to the exe:
 
 ```text
 LcdFusion.exe
+LcdFusion.dll
+LcdFusion.deps.json
+LcdFusion.runtimeconfig.json
 LibreHardwareMonitorLib.dll
 HidSharp.dll
 LibUsbDotNet.LibUsbDotNet.dll
+System.Drawing.Common.dll
+System.IO.Ports.dll
+System.Management.dll
 renderer\wpe-renderer.exe          # optional, from LcdFusion-WpeRenderer (GPL-2.0)
 ```
 
@@ -83,32 +89,36 @@ Profiles and settings are stored under `%APPDATA%\LcdFusion\` (`profiles\*.xml`,
 
 ## Build from source
 
-SDK‑style project targeting **.NET Framework 4.8** (WPF + Windows Forms, **x64**). With the [.NET SDK](https://dotnet.microsoft.com/download) installed:
+SDK‑style solution targeting **.NET 8** (`net8.0-windows`, WPF + Windows Forms, **x64**). With the [.NET 9+ SDK](https://dotnet.microsoft.com/download) (needed to parse `LcdFusion.slnx`) and the **.NET 8 Desktop Runtime (x64)** (needed to run `LcdFusion.Tests.exe`) installed:
 
 ```powershell
-dotnet build LcdFusion/LcdFusion.csproj -c Release
-# or produce the MIT portable zip (exe + dependencies; excludes GPL wpe-renderer.exe):
+dotnet build LcdFusion.slnx -c Release
+# Produce the default framework-dependent MIT portable zip (~6–10 MB, requires .NET 8 Desktop Runtime):
 ./pack.ps1 -Version 1.0.15
+# Or produce a self-contained portable zip (~70 MB, bundles .NET 8 runtime):
+./pack.ps1 -Version 1.0.15 -SelfContained
 ```
 
-`LibUsbDotNet` and `LibreHardwareMonitorLib` (along with its transitive dependencies such as `HidSharp`) are restored from NuGet. `pack.ps1` intentionally excludes any `wpe-renderer.exe` binary and writes a `renderer\README.txt` explaining how to install the optional GPL‑2.0 renderer separately.
+NuGet packages (`LibreHardwareMonitorLib`, `HidSharp`, `LibUsbDotNet`, `System.Drawing.Common`, `System.IO.Ports`, `System.Management`) are restored automatically. `pack.ps1` strictly excludes `.pdb` files, `dashboards\`, and any `wpe-renderer.exe` binary, and writes `renderer\README.txt` explaining how to install the optional GPL‑2.0 renderer separately.
 
 ---
 
 ## How it works
 
 ```text
-MainWindow ──> ContentEngine ──> ValkyrieDirectService     (HID init + bulk UYVY, multi-panel)
-  (WPF UI)        (renders     ├─> BoWeiDirectService      (WinUSB + BGR565-LE + brightness)
-  + Wallpaper      scenes &    ├─> ThermalrightDirectService (WinUSB + JPEG)
-    Catalog        overlays)   ├─> SensorService           (LibreHardwareMonitorLib / HWiNFO / WMI)
-                               └─> WallpaperRendererIpc    (Medium-Integrity named pipe + BGRA32 SHM)
-                                     └─> wpe-renderer.exe  (optional GPL-2.0 child process)
+MainWindow ──> ContentEngine ──> DeviceRegistry ──> AsyncDriverHost ──> 19x ILcdDriver
+  (WPF UI)      (unified slots,  (19 factories:     (non-blocking       (UsbValkyrieMs9132Driver,
+  + Wallpaper    renders scenes   USB/HID/Serial)    coalesced queue,    UsbBoWeiWinUsbDriver,
+    Catalog      & overlays)                         IRefreshableDriver  UsbThermalrightTrofeoDriver,
+                                                     keepalive, backoff) + 16 other panel drivers)
+                             ├─> SensorService      (LibreHardwareMonitorLib / HWiNFO / WMI)
+                             └─> WallpaperRendererIpc (Medium-Integrity named pipe + BGRA32 SHM)
+                                   └─> wpe-renderer.exe (optional GPL-2.0 child process)
 ```
 
-- **`ContentEngine`** holds one `LcdScene` per screen (both legacy Valkyrie / BoWei / Thermalright and dynamic drivers), composites the active `IBackgroundSource` (`StaticImageSource`, `GifState`, `WallpaperFrameSource`, or `DashboardRenderer`) at the panel’s native resolution on a worker thread, and pushes frames to the device services. It also drives the viewport‑aware multi‑screen preview pool and forwards smoothed sensor snapshots to dynamic `web` wallpapers.
-- **`DashboardRenderer`** renders the 4 built‑in adaptive hardware dashboards (pure GDI+, automatically adapting to square, circular, tall portrait, and ultra‑wide strip screens).
-- **`*DirectService`** classes own one USB protocol each. They expose a simple “show this frame” API and run their own streaming loop.
+- **`ContentEngine`** holds a unified `ScreenSlot` per screen, composites the active `IBackgroundSource` (`StaticImageSource`, `GifState`, `WallpaperFrameSource`, or `DashboardRenderer`) at the panel’s native resolution on a worker thread, and dispatches frames through each slot’s `AsyncDriverHost`. It also drives the viewport‑aware multi‑screen preview pool and forwards smoothed sensor snapshots to dynamic `web` wallpapers.
+- **`DashboardRenderer`** renders the built‑in adaptive hardware dashboards (pure GDI+, automatically adapting to square, circular, tall portrait, and ultra‑wide strip screens).
+- **`Drivers/` (`DeviceRegistry`, `AsyncDriverHost`, `ILcdDriver`)** unifies all 19 display protocols — including the former legacy Valkyrie, BoWei, and Thermalright direct services (now `UsbValkyrieMs9132Driver`, `UsbBoWeiWinUsbDriver`, and `UsbThermalrightTrofeoDriver`) — into stateless `ILcdDriver` + `ILcdDriverFactory` implementations wrapped by `AsyncDriverHost` with `IRefreshableDriver` continuous refresh/heartbeat and exponential backoff.
 - **`WallpaperCatalog` & `WallpaperRendererIpc`** discover Steam Workshop (`431960`) / local Wallpaper Engine projects, parse `project.json` user properties, manage the de‑elevated renderer child process (Shell token + Job Object + exponential‑backoff crash recovery), and read tear‑free frames from double‑buffered shared memory.
 - **`SensorService`** reads CPU/GPU/RAM values (LibreHardwareMonitor first, then a running HWiNFO shared‑memory block or OHM/LHM WMI as fallbacks), applies Median‑of‑3 + EMA smoothing and sanity bounds, and serves synchronized `1500 ms` readings to both built‑in dashboards and `web` wallpapers.
 - **`UI/` (`OverviewStageView`, `FocusStageView`, `EditDrawerView`, `SettingsDrawerView`, `UiIcons`)** implements the single‑window gallery + Focus Edit Mode + slide‑in drawer interface; **`Theme.cs`** is the obsidian dark design system; **`Loc.cs`** is the string table (`it` / `en` / `de` / `zh`); **`ProfileService.cs`** persists sessions, dashboard settings, circular masks, and wallpaper property overrides to XML.
@@ -135,48 +145,50 @@ Add a dictionary to [`LcdFusion/Loc.cs`](LcdFusion/Loc.cs) and an entry to `Loc.
 Most AIO LCDs from these brands speak one of a handful of USB protocols. Adding one is usually:
 
 1. **Identify the device.** Find its `VID:PID` (Device Manager → Details → Hardware Ids) and panel resolution. Add an entry to [`LcdFusion/ProductCatalog.cs`](LcdFusion/ProductCatalog.cs).
-2. **Does it match an existing protocol?** If the framing/format matches an implemented panel (e.g., another MacroSilicon / Valkyrie panel timing or Thermalright JPEG panel at a different resolution), you can often reuse `ValkyrieDirectService` / `BoWeiDirectService` / `ThermalrightDirectService` with the new catalog entry.
+2. **Does it match an existing protocol?** If the framing/format matches an implemented panel (e.g., another MacroSilicon / Valkyrie panel timing or Thermalright JPEG panel at a different resolution), you can often reuse an existing `ILcdDriver` implementation (such as `UsbValkyrieMs9132Driver`, `UsbBoWeiWinUsbDriver`, or `UsbThermalrightTrofeoDriver`) with the new catalog entry.
 3. **New protocol? Reverse it from a USB capture:**
    - Capture USB with [USBPcap](https://desowin.org/usbpcap/) / Wireshark while the vendor app drives the panel.
    - Analyze with the helpers in [`tools/`](tools): `parse-usbpcap.ps1` (summarize endpoints, dump control/bulk transfers) and `extract-valkyrie-init.ps1` (extract an ordered command sequence). They already understand the USBPcap link type.
    - Diff a working capture against a black/idle one to find the missing init/commit commands.
-   - Implement a `FooDirectService` exposing the same shape as the existing services (`Show…()` + a streaming loop + `Stop()`), and have `ContentEngine` push to it.
-4. **Wire it into the engine/UI.** `ContentEngine` renders a `Bitmap` at the panel’s size — convert it to the panel’s pixel/wire format inside your service.
+   - Implement a stateless `ILcdDriver` (optionally `IRefreshableDriver` / `IDynamicPanelDriver`) plus a matching `ILcdDriverFactory`, and register the factory in `DeviceRegistry`.
+4. **Automatic engine & UI wiring.** Once registered in `DeviceRegistry`, `DeviceService` discovers the screen automatically and `ContentEngine` renders frames at the panel’s native resolution and pushes them via `AsyncDriverHost`.
 
 If you have a panel but can’t capture it, open an issue with the `VID:PID`, a photo, and the vendor app name — someone with the hardware may help.
 
 ### Project layout
 
 ```text
-LcdFusion/                        # main application (.NET Framework 4.8, x64)
-  LcdFusion.csproj                # SDK-style project (net48, x64, WPF + WinForms)
+LcdFusion/                        # main application (.NET 8 / net8.0-windows, x64)
+  LcdFusion.csproj                # SDK-style project (net8.0-windows, x64, WPF + WinForms)
   app.manifest, app.ico           # UAC elevation manifest + icon
   MainWindow.cs                   # WPF window shell, stage transitions, tray host & auto-save orchestration
   TrayMenuWindow.cs               # minimal frameless system tray menu
   Theme.cs                        # obsidian dark design system (XAML resource dictionary)
   Loc.cs                          # i18n string tables (it / en / de / zh)
-  DashboardRenderer.cs            # 4 built-in adaptive hardware telemetry dashboards (pure GDI+)
-  ContentEngine.cs                # multi-screen scene model, sensor loop, display-off & perf controls
-  ContentEngine.Dynamic.cs        # dynamic driver slots & viewport-aware multi-screen preview pool
+  DashboardRenderer.cs            # built-in adaptive hardware telemetry dashboards (pure GDI+)
+  ContentEngine.cs                # unified multi-screen scene model, sensor loop, display-off & perf controls
+  ContentEngine.Dynamic.cs        # unified driver slot management & viewport-aware multi-screen preview pool
+  Drivers/                        # unified ILcdDriver + DeviceRegistry (19 factories) + AsyncDriverHost
+    Common/                       # AsyncDriverHost, PixelEncoders, ImageEncoders, DesCrypto, DirtyRegionTracker
+    Usb/                          # UsbValkyrieMs9132Driver, UsbBoWeiWinUsbDriver, UsbThermalrightTrofeoDriver, etc.
+    Hid/                          # USB HID display drivers (NZXT, Thermaltake, AIGO, Thermalright HID)
+    Serial/                       # USB-serial display drivers (Turing, XuanFang, Kipye, WeAct, Jonsbo, Hongtai)
   UI/                             # OverviewStageView, FocusStageView, EditDrawerView, SettingsDrawerView, UiIcons, ScreenViewModel
   BackgroundSource.cs             # IBackgroundSource (StaticImageSource, GifState)
   GpuCatalog.cs                   # DXGI GPU adapter enumeration & renderer GPU payload resolution
-  WallpaperCatalog.cs             # Steam Workshop (431960) & project.json scanner
-  WallpaperRendererIpc.cs         # IPC v1 host (Shell de-elevation, named pipes, Job Object, SHM)
-  ValkyrieDirectService.cs        # Valkyrie HID + bulk UYVY multi-panel driver
-  BoWeiDirectService.cs           # BoWei WinUSB BGR565-LE driver (480x480 + brightness)
-  ThermalrightDirectService.cs    # Thermalright WinUSB JPEG driver (1920x462)
+  WallpaperCatalog.cs             # Steam Workshop (431960) & project.json scanner (System.Text.Json)
+  WallpaperRendererIpc.cs         # IPC v1 host (Shell de-elevation, SDDL SHM, named pipes, Job Object)
   SensorService.cs                # CPU/GPU/RAM sensors + Median-of-3/EMA smoother (LHM + HWiNFO/WMI)
   ProfileService.cs               # session + settings persistence (XML, embedded media, dashboard & wallpaper props)
   AutoStartService.cs             # launch-at-logon (Scheduled Task)
   ProductCatalog.cs               # supported hardware & Valkyrie panel catalog
   DeviceService.cs, VendorService.cs
   licenses/                       # third-party license texts
-LcdFusion.Tests/                  # automated unit & WPF STA UI regression test suite
+LcdFusion.Tests/                  # automated unit & WPF STA UI regression test suite (net8.0-windows)
 protocol/
   ValkyrieHidInitializer.cs       # Valkyrie HID init & panel timing probe
 tools/
-  wpe-renderer-mock/              # 64-bit C# mock renderer for IPC v1 testing
+  wpe-renderer-mock/              # 64-bit .NET 8 mock renderer for IPC v1 testing
   extract-valkyrie-init.ps1       # USB init sequence extractor
   parse-usbpcap.ps1               # USBPcap capture analyzer
 ```
@@ -186,8 +198,9 @@ tools/
 - **LibreHardwareMonitorLib** — MPL‑2.0. https://github.com/LibreHardwareMonitor/LibreHardwareMonitor
 - **HidSharp** — Apache‑2.0 / MIT. https://www.zer7.com/software/hidsharp
 - **LibUsbDotNet** — LGPL‑3.0. https://github.com/LibUsbDotNet/LibUsbDotNet
+- **Microsoft .NET Packages (`System.Drawing.Common`, `System.IO.Ports`, `System.Management`)** — MIT. https://github.com/dotnet/runtime
 
-License texts are in [`LcdFusion/licenses/`](LcdFusion/licenses). These components are redistributed as binaries; their licenses apply to them.
+License texts are in [`LcdFusion/licenses/`](LcdFusion/licenses) and [`THIRD_PARTY_NOTICES.md`](LcdFusion/THIRD_PARTY_NOTICES.md). These components are redistributed as binaries; their licenses apply to them.
 
 ## Legal & licensing
 

@@ -86,8 +86,8 @@ namespace LcdFusion.Drivers.Serial
 
         public override void Dispose()
         {
-            _keepalive.Dispose();
             base.Dispose();
+            _keepalive.Dispose();
         }
     }
 

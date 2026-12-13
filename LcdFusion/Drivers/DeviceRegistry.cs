@@ -17,12 +17,11 @@ namespace LcdFusion.Drivers
             {
                 if (_initialized) return;
                 _initialized = true;
-                // Legacy adapters are always registered as built-in instances.
-                ActiveDrivers[ScreenKeys.Valkyrie] = new ValkyrieLegacyDriver();
-                ActiveDrivers[ScreenKeys.BoWei] = new BoWeiLegacyDriver();
-                ActiveDrivers[ScreenKeys.Thermalright] = new ThermalrightLegacyDriver();
 
-                // Register all 15 new clean-room protocol factories (covering 56+ models).
+                // Register all 19 unified ILcdDriverFactory implementations (3 core direct-USB + 16 multi-vendor).
+                Factories.Add(new Usb.UsbValkyrieMs9132Factory());
+                Factories.Add(new Usb.UsbBoWeiWinUsbFactory());
+                Factories.Add(new Usb.UsbThermalrightTrofeoFactory());
                 Factories.Add(new ThermalrightHidDriverFactory());
                 Factories.Add(new Serial.SerialTuringRevAFactory());
                 Factories.Add(new Serial.SerialXuanFangRevBFactory());
@@ -100,8 +99,30 @@ namespace LcdFusion.Drivers
                 if (reg.CreateDriver == null) return null;
                 ILcdDriver created = reg.CreateDriver();
                 if (created != null)
+                {
+                    // Wrap all drivers in AsyncDriverHost so slow/blocking/unplugged USB/HID/Serial I/O
+                    // never stalls ContentEngine's render loop or other connected displays.
+                    if (!(created is Common.AsyncDriverHost))
+                        created = new Common.AsyncDriverHost(created);
                     ActiveDrivers[reg.ScreenKey] = created;
+                }
                 return created;
+            }
+        }
+
+        public static void RemoveAndDisposeDriver(string screenKey)
+        {
+            if (string.IsNullOrEmpty(screenKey)) return;
+            ILcdDriver driver = null;
+            lock (Sync)
+            {
+                if (ActiveDrivers.TryGetValue(screenKey, out driver))
+                    ActiveDrivers.Remove(screenKey);
+            }
+            if (driver != null)
+            {
+                try { driver.Stop(); } catch { }
+                try { driver.Dispose(); } catch { }
             }
         }
 
@@ -134,22 +155,25 @@ namespace LcdFusion.Drivers
             }
         }
 
-        public static void StopAllDynamic()
+        public static void StopAll()
         {
+            List<ILcdDriver> toDispose;
             lock (Sync)
             {
-                var toRemove = new List<string>();
-                foreach (KeyValuePair<string, ILcdDriver> kv in ActiveDrivers)
-                {
-                    ScreenId legacy;
-                    if (ScreenKeys.TryToLegacy(kv.Key, out legacy)) continue;
-                    try { kv.Value.Stop(); kv.Value.Dispose(); } catch { }
-                    toRemove.Add(kv.Key);
-                }
-                foreach (string k in toRemove)
-                    ActiveDrivers.Remove(k);
+                toDispose = new List<ILcdDriver>(ActiveDrivers.Values);
+                ActiveDrivers.Clear();
                 ClaimedEndpoints.Clear();
             }
+            for (int i = 0; i < toDispose.Count; i++)
+            {
+                try { toDispose[i].Stop(); } catch { }
+                try { toDispose[i].Dispose(); } catch { }
+            }
+        }
+
+        public static void StopAllDynamic()
+        {
+            StopAll();
         }
     }
 }

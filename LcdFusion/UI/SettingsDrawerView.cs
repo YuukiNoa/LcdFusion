@@ -334,15 +334,18 @@ namespace LcdFusion.UI
                     string.IsNullOrEmpty(_state.ResolvedAssetsDir) ? Loc.T("wpe.notFound") : _state.ResolvedAssetsDir,
                     delegate
                     {
-                        using (var dlg = new System.Windows.Forms.FolderBrowserDialog())
+                        var dlg = new OpenFolderDialog
                         {
-                            if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
-                            {
-                                _state.AssetsDirPath = dlg.SelectedPath;
-                                _state.ResolvedAssetsDir = dlg.SelectedPath;
-                                if (WallpaperPathsChanged != null) WallpaperPathsChanged(_state.RendererExePath, _state.AssetsDirPath);
-                                RebuildBody();
-                            }
+                            Title = Loc.T("wpe.assets")
+                        };
+                        if (!string.IsNullOrWhiteSpace(_state.ResolvedAssetsDir) && System.IO.Directory.Exists(_state.ResolvedAssetsDir))
+                            dlg.InitialDirectory = _state.ResolvedAssetsDir;
+                        if (dlg.ShowDialog() == true && !string.IsNullOrWhiteSpace(dlg.FolderName))
+                        {
+                            _state.AssetsDirPath = dlg.FolderName;
+                            _state.ResolvedAssetsDir = dlg.FolderName;
+                            if (WallpaperPathsChanged != null) WallpaperPathsChanged(_state.RendererExePath, _state.AssetsDirPath);
+                            RebuildBody();
                         }
                     }));
                 wpeSubBox.Child = wpeSubStack;

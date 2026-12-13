@@ -175,9 +175,23 @@ namespace LcdFusion.Drivers.Usb
             return trimmed;
         }
 
+        private readonly byte[] _batchBuf = new byte[RecordSize * RecordsPerWrite]; // 4096 bytes reused per frame
+        private readonly byte[] _ackBuf = new byte[64];
+
+        private static void WriteRecordHeaderInto(byte[] dst, int offset, ushort seq)
+        {
+            Array.Clear(dst, offset, RecordHeaderSize);
+            dst[offset] = 0xAA;
+            dst[offset + 1] = 0x55;
+            dst[offset + 10] = 0x02;
+            dst[offset + 11] = (byte)((seq >> 8) & 0xFF);
+            dst[offset + 12] = (byte)(seq & 0xFF);
+            dst[offset + 31] = 0xBB;
+        }
+
         private void SendFrameLocked(byte[] bgr)
         {
-            byte[] batch = new byte[RecordSize * RecordsPerWrite]; // 4096 bytes
+            byte[] batch = _batchBuf;
             int rec = 0;
             while (rec < RecordsPerFrame)
             {
@@ -187,23 +201,23 @@ namespace LcdFusion.Drivers.Usb
                 {
                     int seq = rec + i;
                     int dstOff = i * RecordSize;
-                    byte[] hdr = BuildRecordHeader((ushort)seq);
-                    Buffer.BlockCopy(hdr, 0, batch, dstOff, RecordHeaderSize);
+                    WriteRecordHeaderInto(batch, dstOff, (ushort)seq);
 
                     int srcOff = seq * RecordPayloadSize;
                     int copy = Math.Max(0, Math.Min(RecordPayloadSize, bgr.Length - srcOff));
                     if (copy > 0)
                         Buffer.BlockCopy(bgr, srcOff, batch, dstOff + RecordHeaderSize, copy);
+                    if (copy < RecordPayloadSize)
+                        Array.Clear(batch, dstOff + RecordHeaderSize + copy, RecordPayloadSize - copy);
                 }
                 _usb.WriteBulk(EpOut, batch, 0, batchLen, 3000);
                 rec += count;
             }
 
-            byte[] ack = new byte[64];
-            int n = _usb.ReadBulk(EpIn, ack, 0, ack.Length, 2000);
-            if (!_committed && (n > 0 && ack[0] == 0x60 || !_committed))
+            int n = _usb.ReadBulk(EpIn, _ackBuf, 0, _ackBuf.Length, 2000);
+            if (!_committed && n > 0 && _ackBuf[0] == 0x60)
             {
-                SendCmdLocked(88); // Commit first frame
+                SendCmdLocked(88); // Commit first frame after device ACK
                 Thread.Sleep(300);
                 _committed = true;
             }
@@ -211,9 +225,9 @@ namespace LcdFusion.Drivers.Usb
 
         private static byte[] ComputeQuickSignature(byte[] data)
         {
-            // Fast 16-byte sampled FNV-1a digest
+            // Dense sampled FNV-1a digest (~4096 sample pairs) to catch small telemetry text edits reliably.
             uint h1 = 2166136261u, h2 = 2166136261u;
-            int step = Math.Max(1, data.Length / 1024);
+            int step = Math.Max(1, data.Length / 4096);
             for (int i = 0; i < data.Length; i += step)
             {
                 h1 = (h1 ^ data[i]) * 16777619u;

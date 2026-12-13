@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 namespace LcdFusion
 {
     // Opts LcdFusion out of Windows 11 EcoQoS / Timer Resolution Throttling and requests 1 ms timer
-    // granularity while actively streaming to an external USB LCD, preventing background stuttering.
+    // granularity while actively streaming animated content to an external USB LCD.
     internal static class ProcessScheduling
     {
         private const int ProcessPowerThrottling = 4;
@@ -13,11 +13,12 @@ namespace LcdFusion
         private const uint ProcessPowerThrottlingIgnoreTimerResolution = 0x4;
 
         private static readonly object Sync = new object();
-        private static bool _highPerfActive;
+        private static volatile bool _highPerfActive;
         private static bool _timerPeriodActive;
 
         public static void SetHighPerformanceMode(bool enabled)
         {
+            if (_highPerfActive == enabled) return;
             lock (Sync)
             {
                 if (_highPerfActive == enabled) return;
@@ -55,25 +56,37 @@ namespace LcdFusion
                 IntPtr self = GetCurrentProcess();
                 int size = Marshal.SizeOf(typeof(PROCESS_POWER_THROTTLING_STATE));
 
-                // Apply each flag separately so Windows 10 (which rejects IGNORE_TIMER_RESOLUTION)
-                // still honors EXECUTION_SPEED opt-out.
-                // ControlMask = flag, StateMask = 0 -> explicitly disable throttling.
-                // ControlMask = 0,    StateMask = 0 -> restore OS default management.
-                var execState = new PROCESS_POWER_THROTTLING_STATE
+                if (disableThrottling)
                 {
-                    Version = ProcessPowerThrottlingCurrentVersion,
-                    ControlMask = disableThrottling ? ProcessPowerThrottlingExecutionSpeed : 0u,
-                    StateMask = 0u
-                };
-                SetProcessInformation(self, ProcessPowerThrottling, ref execState, (uint)size);
-
-                var timerState = new PROCESS_POWER_THROTTLING_STATE
+                    // SetProcessInformation replaces the entire mask; set both flags in one call first.
+                    var combined = new PROCESS_POWER_THROTTLING_STATE
+                    {
+                        Version = ProcessPowerThrottlingCurrentVersion,
+                        ControlMask = ProcessPowerThrottlingExecutionSpeed | ProcessPowerThrottlingIgnoreTimerResolution,
+                        StateMask = 0u
+                    };
+                    if (!SetProcessInformation(self, ProcessPowerThrottling, ref combined, (uint)size))
+                    {
+                        // Windows 10 rejects IGNORE_TIMER_RESOLUTION (0x4); fall back to EXECUTION_SPEED only.
+                        var execOnly = new PROCESS_POWER_THROTTLING_STATE
+                        {
+                            Version = ProcessPowerThrottlingCurrentVersion,
+                            ControlMask = ProcessPowerThrottlingExecutionSpeed,
+                            StateMask = 0u
+                        };
+                        SetProcessInformation(self, ProcessPowerThrottling, ref execOnly, (uint)size);
+                    }
+                }
+                else
                 {
-                    Version = ProcessPowerThrottlingCurrentVersion,
-                    ControlMask = disableThrottling ? ProcessPowerThrottlingIgnoreTimerResolution : 0u,
-                    StateMask = 0u
-                };
-                SetProcessInformation(self, ProcessPowerThrottling, ref timerState, (uint)size);
+                    var restore = new PROCESS_POWER_THROTTLING_STATE
+                    {
+                        Version = ProcessPowerThrottlingCurrentVersion,
+                        ControlMask = 0u,
+                        StateMask = 0u
+                    };
+                    SetProcessInformation(self, ProcessPowerThrottling, ref restore, (uint)size);
+                }
             }
             catch
             {

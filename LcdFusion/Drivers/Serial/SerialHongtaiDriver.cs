@@ -11,12 +11,14 @@ namespace LcdFusion.Drivers.Serial
     /// Clean-room driver for Hongtai / Jungle Leopard (33C3:7788) and MAJESTY / TZMRIT 9.16" (33C3:7792).
     /// 2,000,000 baud (2 Mbaud), framed 55 AA <len_u16le> <cmd> <data> <sum_u16le>, JPEG <= 80 KB (cmd 0x11), 1.0s keepalive.
     /// </summary>
-    internal sealed class SerialHongtaiDriver : SerialPanelBase
+    internal sealed class SerialHongtaiDriver : SerialPanelBase, IDynamicPanelDriver
     {
+        public event Action PanelChanged;
         public const ushort VendorId = 0x33C3;
         public const ushort FamilyPid = 0x7788;
         public const ushort MajestyPid = 0x7792;
-        private const int MaxJpegBytes = 80 * 1024;
+        // 16-bit header length field = 1 (cmd) + 4 (u32 len) + jpeg.Length <= 65535 => max JPEG 65530 bytes.
+        private const int MaxJpegBytes = 65530;
 
         private static readonly byte[] ResetSeq = { 0xFF, 0xD9, 0xFF, 0xD9, 0x00, 0x00, 0x00, 0x00 };
         private static readonly byte[] PictureTrailer = { 0xFF, 0xD9, 0xFF, 0xD9 };
@@ -69,28 +71,30 @@ namespace LcdFusion.Drivers.Serial
 
         internal static byte[] BuildPictureFrame(byte[] jpeg)
         {
+            if (jpeg == null || jpeg.Length == 0 || jpeg.Length > MaxJpegBytes)
+                throw new ArgumentException("Hongtai JPEG payload must be 1.." + MaxJpegBytes + " bytes.", "jpeg");
             // cmd 0x11 + <jpeg_len_u32le> + <jpeg> + <sum_u16le> + FF D9 FF D9
             int payloadLen = 4 + jpeg.Length;
-            byte[] headerAndBody = new byte[5 + payloadLen];
-            headerAndBody[0] = 0x55;
-            headerAndBody[1] = 0xAA;
-            headerAndBody[2] = (byte)((1 + payloadLen) & 0xFF);
-            headerAndBody[3] = (byte)(((1 + payloadLen) >> 8) & 0xFF);
-            headerAndBody[4] = 0x11;
-            headerAndBody[5] = (byte)(jpeg.Length & 0xFF);
-            headerAndBody[6] = (byte)((jpeg.Length >> 8) & 0xFF);
-            headerAndBody[7] = (byte)((jpeg.Length >> 16) & 0xFF);
-            headerAndBody[8] = (byte)((jpeg.Length >> 24) & 0xFF);
-            Buffer.BlockCopy(jpeg, 0, headerAndBody, 9, jpeg.Length);
+            int headerAndBodyLen = 5 + payloadLen;
+            byte[] packet = new byte[headerAndBodyLen + 2 + PictureTrailer.Length];
+            packet[0] = 0x55;
+            packet[1] = 0xAA;
+            int lenField = 1 + payloadLen;
+            packet[2] = (byte)(lenField & 0xFF);
+            packet[3] = (byte)((lenField >> 8) & 0xFF);
+            packet[4] = 0x11;
+            packet[5] = (byte)(jpeg.Length & 0xFF);
+            packet[6] = (byte)((jpeg.Length >> 8) & 0xFF);
+            packet[7] = (byte)((jpeg.Length >> 16) & 0xFF);
+            packet[8] = (byte)((jpeg.Length >> 24) & 0xFF);
+            Buffer.BlockCopy(jpeg, 0, packet, 9, jpeg.Length);
 
             int sum = 0;
-            for (int i = 0; i < headerAndBody.Length; i++) sum += headerAndBody[i];
+            for (int i = 0; i < headerAndBodyLen; i++) sum += packet[i];
 
-            byte[] packet = new byte[headerAndBody.Length + 2 + PictureTrailer.Length];
-            Buffer.BlockCopy(headerAndBody, 0, packet, 0, headerAndBody.Length);
-            packet[headerAndBody.Length] = (byte)(sum & 0xFF);
-            packet[headerAndBody.Length + 1] = (byte)((sum >> 8) & 0xFF);
-            Buffer.BlockCopy(PictureTrailer, 0, packet, headerAndBody.Length + 2, PictureTrailer.Length);
+            packet[headerAndBodyLen] = (byte)(sum & 0xFF);
+            packet[headerAndBodyLen + 1] = (byte)((sum >> 8) & 0xFF);
+            Buffer.BlockCopy(PictureTrailer, 0, packet, headerAndBodyLen + 2, PictureTrailer.Length);
             return packet;
         }
 
@@ -109,8 +113,14 @@ namespace LcdFusion.Drivers.Serial
                 int w, h;
                 if (wm.Success && hm.Success && int.TryParse(wm.Groups[1].Value, out w) && int.TryParse(hm.Groups[1].Value, out h) && w > 0 && h > 0)
                 {
+                    bool changed = NativeWidth != w || NativeHeight != h;
                     NativeWidth = w;
                     NativeHeight = h;
+                    if (changed)
+                    {
+                        Action handler = PanelChanged;
+                        if (handler != null) { try { handler(); } catch { } }
+                    }
                 }
             }
 
@@ -172,8 +182,8 @@ namespace LcdFusion.Drivers.Serial
 
         public override void Dispose()
         {
-            _keepalive.Dispose();
             base.Dispose();
+            _keepalive.Dispose();
         }
     }
 

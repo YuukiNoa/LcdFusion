@@ -20,8 +20,43 @@ namespace LcdFusion.UI
     {
         private enum ContentTab { Builtin, Wallpaper, Local }
 
+        private sealed class ThumbCacheEntry
+        {
+            public string Key;
+            public BitmapSource Bitmap;
+        }
+
+        private sealed class DashThumbRequest
+        {
+            public string CacheKey;
+            public string PresetId;
+            public System.Drawing.Color Accent;
+            public Border TargetBox;
+        }
+
         private static readonly string[] AccentSwatches =
             { "#5E8BFF", "#38BDF8", "#34D399", "#FBBF24", "#F87171", "#E2E8F0" };
+
+        private static readonly DoubleCollection DashedStrokePattern = CreateFrozenDashPattern();
+
+        private static DoubleCollection CreateFrozenDashPattern()
+        {
+            var dc = new DoubleCollection { 4, 3 };
+            dc.Freeze();
+            return dc;
+        }
+
+        private static readonly LinearGradientBrush CustomSwatchBrush = CreateFrozenCustomSwatchBrush();
+
+        private static LinearGradientBrush CreateFrozenCustomSwatchBrush()
+        {
+            var b = new LinearGradientBrush(
+                (Color)ColorConverter.ConvertFromString("#5E8BFF"),
+                (Color)ColorConverter.ConvertFromString("#F472B6"),
+                45);
+            b.Freeze();
+            return b;
+        }
 
         private readonly Button _tabBuiltin;
         private readonly Button _tabWallpaper;
@@ -35,9 +70,13 @@ namespace LcdFusion.UI
         private readonly StackPanel _paramsHost;
 
         private const int MaxConcurrentThumbDecoders = 3;
+        private const int MaxThumbCacheCapacity = 160;
 
-        private readonly Dictionary<string, BitmapSource> _thumbCache =
-            new Dictionary<string, BitmapSource>(StringComparer.OrdinalIgnoreCase);
+        // Bounded O(1) LRU thumbnail cache (shared between dashboard and file thumbnails).
+        private readonly Dictionary<string, LinkedListNode<ThumbCacheEntry>> _thumbCache =
+            new Dictionary<string, LinkedListNode<ThumbCacheEntry>>(StringComparer.OrdinalIgnoreCase);
+        private readonly LinkedList<ThumbCacheEntry> _thumbLru = new LinkedList<ThumbCacheEntry>();
+
         private readonly HashSet<string> _failedThumbs =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, List<KeyValuePair<int, Border>>> _pendingThumbs =
@@ -49,6 +88,8 @@ namespace LcdFusion.UI
         internal Func<string, BitmapSource> _thumbDecoder = DecodeFileThumbOffThread;
 
         private readonly DispatcherTimer _wpePropDebounce;
+        private readonly DispatcherTimer _searchDebounce;
+        private bool _suppressSearchTextChanged;
         private readonly Dictionary<string, string> _pendingWpeProps =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private List<WallpaperPropertyDef> _pendingWpeDefs;
@@ -107,10 +148,23 @@ namespace LcdFusion.UI
                 Margin = new Thickness(10, 0, 10, 0),
                 IsHitTestVisible = false
             };
+
+            _searchDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+            _searchDebounce.Tick += delegate
+            {
+                _searchDebounce.Stop();
+                if (_activeTab == ContentTab.Wallpaper) RebuildContentGrid();
+            };
+
             _searchBox.TextChanged += delegate
             {
                 _searchPlaceholder.Visibility = string.IsNullOrEmpty(_searchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
-                if (_activeTab == ContentTab.Wallpaper) RebuildContentGrid();
+                if (_suppressSearchTextChanged) return;
+                if (_activeTab == ContentTab.Wallpaper)
+                {
+                    _searchDebounce.Stop();
+                    _searchDebounce.Start();
+                }
             };
             _searchWrap.Children.Add(_searchBox);
             _searchWrap.Children.Add(_searchPlaceholder);
@@ -176,6 +230,7 @@ namespace LcdFusion.UI
         public void Bind(ScreenViewModel model, ContentEngine engine, List<string> recentLocalFiles, bool autoSelectTab)
         {
             FlushPendingWpeProps();
+            _searchDebounce.Stop();
             _model = model;
             _engine = engine;
             _recentLocalFiles = recentLocalFiles ?? new List<string>();
@@ -185,10 +240,14 @@ namespace LcdFusion.UI
             if (autoSelectTab)
             {
                 if (!string.IsNullOrEmpty(_searchBox.Text))
-                    _searchBox.Text = "";
+                {
+                    _suppressSearchTextChanged = true;
+                    try { _searchBox.Text = ""; }
+                    finally { _suppressSearchTextChanged = false; }
+                }
                 if (_model != null && _engine != null)
                 {
-                    BackgroundKind bg = _engine.Scene(_model.ScreenKey).Background;
+                    BackgroundKind bg = _engine.GetSceneSnapshot(_model.ScreenKey).Background;
                     if (bg == BackgroundKind.Wallpaper) _activeTab = ContentTab.Wallpaper;
                     else if (bg == BackgroundKind.Image || bg == BackgroundKind.Gif || bg == BackgroundKind.Color) _activeTab = ContentTab.Local;
                     else _activeTab = ContentTab.Builtin;
@@ -199,6 +258,18 @@ namespace LcdFusion.UI
             UpdateTabStyles();
             RebuildContentGrid();
             RebuildParams();
+        }
+
+        public void Unbind()
+        {
+            FlushPendingWpeProps();
+            _searchDebounce.Stop();
+            CancelPendingThumbDecodes();
+            _model = null;
+            _engine = null;
+            _contentHost.Children.Clear();
+            _paramsHost.Children.Clear();
+            ClearError();
         }
 
         public void Refresh()
@@ -256,44 +327,89 @@ namespace LcdFusion.UI
 
         private void BuildBuiltinGrid()
         {
-            LcdScene scene = _engine.Scene(_model.ScreenKey);
+            SceneSnapshot scene = _engine.GetSceneSnapshot(_model.ScreenKey);
             var grid = new UniformGrid { Columns = 2 };
+            List<DashThumbRequest> uncached = null;
 
-            for (int i = 0; i < DashboardRenderer.Presets.Length; i++)
+            List<DashboardPresetInfo> presets = DashboardRenderer.GetAllPresets();
+            for (int i = 0; i < presets.Count; i++)
             {
-                DashboardPresetInfo preset = DashboardRenderer.Presets[i];
-                bool isActive = scene.Background == BackgroundKind.Dashboard &&
-                                string.Equals(scene.DashboardId, preset.Id, StringComparison.OrdinalIgnoreCase);
-
-                System.Drawing.Color thumbAccent = isActive
-                    ? scene.AccentColor
-                    : ParseSdColor(preset.DefaultAccentHex);
-
-                string cacheKey = "dash:" + preset.Id + ":" + thumbAccent.ToArgb();
-                BitmapSource thumb;
-                if (!_thumbCache.TryGetValue(cacheKey, out thumb))
-                {
-                    if (_thumbCache.Count > 128) _thumbCache.Clear();
-                    thumb = DashboardRenderer.RenderThumbnail(preset.Id, thumbAccent, 160, 96);
-                    _thumbCache[cacheKey] = thumb;
-                }
-
-                string presetId = preset.Id;
-                string defaultHex = preset.DefaultAccentHex;
-                grid.Children.Add(MakeThumbCard(preset.DisplayName, thumb, null, "#5E8BFF", isActive, delegate
-                {
-                    ClearError();
-                    DiscardPendingWpeProps();
-                    _engine.LoadDashboard(_model.ScreenKey, presetId);
-                    if (_engine.Scene(_model.ScreenKey).AccentColor.A == 0)
-                        _engine.Edit(_model.ScreenKey, s => s.AccentColor = ParseSdColor(defaultHex));
-                    NotifySceneChanged();
-                    RebuildContentGrid();
-                    RebuildParams();
-                }));
+                AddDashboardCard(grid, presets[i], scene, ref uncached);
             }
 
             _contentHost.Children.Add(grid);
+
+            if (uncached != null && uncached.Count > 0)
+            {
+                int capturedGen = _gridGeneration;
+                List<DashThumbRequest> batch = uncached;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        if (Volatile.Read(ref _gridGeneration) != capturedGen || Dispatcher.HasShutdownStarted)
+                            return;
+                        DashThumbRequest req = batch[i];
+                        BitmapSource rendered = null;
+                        try { rendered = DashboardRenderer.RenderThumbnail(req.PresetId, req.Accent, 160, 96); }
+                        catch { rendered = null; }
+                        if (rendered == null || Dispatcher.HasShutdownStarted) continue;
+
+                        DashThumbRequest capturedReq = req;
+                        BitmapSource capturedBmp = rendered;
+                        try
+                        {
+                            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
+                            {
+                                PutCachedThumb(capturedReq.CacheKey, capturedBmp);
+                                if (_gridGeneration == capturedGen && capturedReq.TargetBox != null)
+                                    ApplyThumbBrush(capturedReq.TargetBox, capturedBmp);
+                            }));
+                        }
+                        catch { }
+                    }
+                });
+            }
+        }
+
+        private void AddDashboardCard(UniformGrid grid, DashboardPresetInfo preset, SceneSnapshot scene, ref List<DashThumbRequest> uncached)
+        {
+            bool isActive = scene.Background == BackgroundKind.Dashboard &&
+                            string.Equals(scene.DashboardId, preset.Id, StringComparison.OrdinalIgnoreCase);
+
+            System.Drawing.Color thumbAccent = isActive
+                ? scene.AccentColor
+                : ParseSdColor(preset.DefaultAccentHex);
+
+            string cacheKey = "dash:" + Loc.Lang + ":" + preset.Id + ":" + thumbAccent.ToArgb();
+            BitmapSource thumb = TryGetCachedThumb(cacheKey);
+
+            string presetId = preset.Id;
+            string defaultHex = preset.DefaultAccentHex;
+            Border previewBox;
+            grid.Children.Add(MakeThumbCard(preset.DisplayName, thumb, null, preset.DefaultAccentHex, isActive, out previewBox, delegate
+            {
+                ClearError();
+                DiscardPendingWpeProps();
+                _engine.LoadDashboard(_model.ScreenKey, presetId);
+                if (_engine.GetSceneSnapshot(_model.ScreenKey).AccentColor.A == 0)
+                    _engine.Edit(_model.ScreenKey, s => s.AccentColor = ParseSdColor(defaultHex));
+                NotifySceneChanged();
+                RebuildContentGrid();
+                RebuildParams();
+            }));
+
+            if (thumb == null)
+            {
+                if (uncached == null) uncached = new List<DashThumbRequest>();
+                uncached.Add(new DashThumbRequest
+                {
+                    CacheKey = cacheKey,
+                    PresetId = presetId,
+                    Accent = thumbAccent,
+                    TargetBox = previewBox
+                });
+            }
         }
 
         // ---- Tab 2: Wallpaper Engine ------------------------------------------------
@@ -307,14 +423,38 @@ namespace LcdFusion.UI
                     _scanningWallpapers = true;
                     ThreadPool.QueueUserWorkItem(delegate
                     {
-                        List<WallpaperEntry> found = WallpaperCatalog.DiscoverWorkshopWallpapers();
-                        Dispatcher.BeginInvoke(new Action(delegate
+                        List<WallpaperEntry> found = null;
+                        try
                         {
-                            _wallpapers = found ?? new List<WallpaperEntry>();
-                            _scanningWallpapers = false;
-                            if (_activeTab == ContentTab.Wallpaper)
-                                RebuildContentGrid();
-                        }));
+                            found = WallpaperCatalog.DiscoverWorkshopWallpapers();
+                        }
+                        catch (Exception ex)
+                        {
+                            AppLogger.Warn("EditDrawer", "DiscoverWorkshopWallpapers failed: " + ex.Message);
+                            found = new List<WallpaperEntry>();
+                        }
+                        finally
+                        {
+                            if (!Dispatcher.HasShutdownStarted)
+                            {
+                                List<WallpaperEntry> result = found ?? new List<WallpaperEntry>();
+                                try
+                                {
+                                    Dispatcher.BeginInvoke(new Action(delegate
+                                    {
+                                        _wallpapers = result;
+                                        _scanningWallpapers = false;
+                                        if (_activeTab == ContentTab.Wallpaper && _model != null && _engine != null)
+                                            RebuildContentGrid();
+                                    }));
+                                }
+                                catch { _scanningWallpapers = false; }
+                            }
+                            else
+                            {
+                                _scanningWallpapers = false;
+                            }
+                        }
                     });
                 }
 
@@ -333,7 +473,7 @@ namespace LcdFusion.UI
                 _searchWrap.Visibility = Visibility.Visible;
 
             string query = (_searchBox.Text ?? "").Trim();
-            LcdScene scene = _engine.Scene(_model.ScreenKey);
+            SceneSnapshot scene = _engine.GetSceneSnapshot(_model.ScreenKey);
             var grid = new UniformGrid { Columns = 2 };
 
             int shown = 0;
@@ -352,7 +492,8 @@ namespace LcdFusion.UI
                 BitmapSource cachedThumb = TryGetCachedThumb(entry.PreviewPath);
                 string dir = entry.Directory;
 
-                grid.Children.Add(MakeThumbCard(entry.DisplayTitle, cachedThumb, cachedThumb == null ? entry.PreviewPath : null, "#38BDF8", isActive, delegate
+                Border unusedBox;
+                grid.Children.Add(MakeThumbCard(entry.DisplayTitle, cachedThumb, cachedThumb == null ? entry.PreviewPath : null, "#38BDF8", isActive, out unusedBox, delegate
                 {
                     if (_engine.LoadWallpaper(_model.ScreenKey, dir))
                     {
@@ -394,26 +535,33 @@ namespace LcdFusion.UI
         private void BrowseWallpaperFolder()
         {
             if (_model == null || _engine == null) return;
-            using (var dlg = new System.Windows.Forms.FolderBrowserDialog())
+            var dlg = new OpenFolderDialog
             {
-                dlg.Description = Loc.T("wpe.browseFolder");
-                if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
+                Title = Loc.T("wpe.browseFolder")
+            };
+            SceneSnapshot curScene = _engine.GetSceneSnapshot(_model.ScreenKey);
+            if (curScene.Background == BackgroundKind.Wallpaper &&
+                !string.IsNullOrWhiteSpace(curScene.MediaPath) &&
+                Directory.Exists(curScene.MediaPath))
+            {
+                dlg.InitialDirectory = curScene.MediaPath;
+            }
+            if (dlg.ShowDialog() == true && !string.IsNullOrWhiteSpace(dlg.FolderName))
+            {
+                if (_engine.LoadWallpaper(_model.ScreenKey, dlg.FolderName))
                 {
-                    if (_engine.LoadWallpaper(_model.ScreenKey, dlg.SelectedPath))
-                    {
-                        ClearError();
-                        DiscardPendingWpeProps();
-                        _wpePropsExpanded = false;
-                        NotifySceneChanged();
-                        RebuildContentGrid();
-                        RebuildParams();
-                    }
-                    else
-                    {
-                        ShowError(string.IsNullOrEmpty(_engine.ResolvedWallpaperRendererPath())
-                            ? Loc.T("err.wpeNoRenderer")
-                            : Loc.T("err.wallpaper") + dlg.SelectedPath);
-                    }
+                    ClearError();
+                    DiscardPendingWpeProps();
+                    _wpePropsExpanded = false;
+                    NotifySceneChanged();
+                    RebuildContentGrid();
+                    RebuildParams();
+                }
+                else
+                {
+                    ShowError(string.IsNullOrEmpty(_engine.ResolvedWallpaperRendererPath())
+                        ? Loc.T("err.wpeNoRenderer")
+                        : Loc.T("err.wallpaper") + dlg.FolderName);
                 }
             }
         }
@@ -422,17 +570,18 @@ namespace LcdFusion.UI
 
         private void BuildLocalGrid()
         {
-            LcdScene scene = _engine.Scene(_model.ScreenKey);
+            SceneSnapshot scene = _engine.GetSceneSnapshot(_model.ScreenKey);
             var grid = new UniformGrid { Columns = 2 };
 
             // Pure solid color card
             bool isSolid = scene.Background == BackgroundKind.Color;
             string solidHex = string.Format("#{0:X2}{1:X2}{2:X2}", scene.BgColor.R, scene.BgColor.G, scene.BgColor.B);
-            grid.Children.Add(MakeThumbCard(Loc.T("local.pureDark"), null, null, isSolid ? solidHex : "#1E293B", isSolid, delegate
+            Border unusedBox;
+            grid.Children.Add(MakeThumbCard(Loc.T("local.pureDark"), null, null, isSolid ? solidHex : "#1E293B", isSolid, out unusedBox, delegate
             {
                 ClearError();
                 DiscardPendingWpeProps();
-                System.Drawing.Color curBg = _engine.Scene(_model.ScreenKey).BgColor;
+                System.Drawing.Color curBg = _engine.GetSceneSnapshot(_model.ScreenKey).BgColor;
                 System.Drawing.Color col = curBg.A == 0 ? System.Drawing.Color.FromArgb(11, 13, 18) : curBg;
                 _engine.LoadSolidColor(_model.ScreenKey, col);
                 NotifySceneChanged();
@@ -452,7 +601,7 @@ namespace LcdFusion.UI
                 string fileName = System.IO.Path.GetFileName(filePath);
                 string capturedPath = filePath;
 
-                grid.Children.Add(MakeThumbCard(fileName, cachedThumb, cachedThumb == null ? capturedPath : null, "#818CF8", isActive, delegate
+                grid.Children.Add(MakeThumbCard(fileName, cachedThumb, cachedThumb == null ? capturedPath : null, "#818CF8", isActive, out unusedBox, delegate
                 {
                     if (_engine.LoadMediaAuto(_model.ScreenKey, capturedPath))
                     {
@@ -507,7 +656,7 @@ namespace LcdFusion.UI
             _paramsHost.Children.Clear();
             if (_model == null || _engine == null) return;
 
-            LcdScene scene = _engine.Scene(_model.ScreenKey);
+            SceneSnapshot scene = _engine.GetSceneSnapshot(_model.ScreenKey);
 
             // 1. Fit / Fill + Reset row (for Image / GIF / Wallpaper)
             if (scene.HasTransformableMedia())
@@ -586,10 +735,7 @@ namespace LcdFusion.UI
                     CornerRadius = new CornerRadius(9),
                     BorderBrush = UiIcons.FreezeBrush("#45FFFFFF"),
                     BorderThickness = new Thickness(1),
-                    Background = new LinearGradientBrush(
-                        (Color)ColorConverter.ConvertFromString("#5E8BFF"),
-                        (Color)ColorConverter.ConvertFromString("#F472B6"),
-                        45),
+                    Background = CustomSwatchBrush,
                     Cursor = Cursors.Hand
                 };
                 UiIcons.ApplyFastTooltip(customDot, Loc.T("color.custom"));
@@ -681,7 +827,7 @@ namespace LcdFusion.UI
             }
         }
 
-        private void BuildInlineWallpaperProperties(LcdScene scene, WallpaperEntry entry)
+        private void BuildInlineWallpaperProperties(SceneSnapshot scene, WallpaperEntry entry)
         {
             List<WallpaperPropertyDef> defs = entry.Properties;
 
@@ -1002,7 +1148,7 @@ namespace LcdFusion.UI
 
         // ---- Micro UI Factories -----------------------------------------------------
 
-        private Border MakeThumbCard(string title, BitmapSource thumb, string asyncFilePath, string fallbackHex, bool active, Action onClick)
+        private Border MakeThumbCard(string title, BitmapSource thumb, string asyncFilePath, string fallbackHex, bool active, out Border previewBox, Action onClick)
         {
             var card = new Border
             {
@@ -1034,13 +1180,13 @@ namespace LcdFusion.UI
             card.MouseLeftButtonUp += delegate { if (onClick != null) onClick(); };
 
             var stack = new StackPanel();
-            var previewBox = new Border
+            previewBox = new Border
             {
                 Height = 62,
                 CornerRadius = new CornerRadius(8),
                 Margin = new Thickness(0, 0, 0, 6)
             };
-            RenderOptions.SetBitmapScalingMode(previewBox, BitmapScalingMode.HighQuality);
+            RenderOptions.SetBitmapScalingMode(previewBox, BitmapScalingMode.Linear);
 
             if (thumb != null)
             {
@@ -1048,13 +1194,16 @@ namespace LcdFusion.UI
             }
             else
             {
-                Color c = (Color)ColorConverter.ConvertFromString(string.IsNullOrEmpty(fallbackHex) ? "#5E8BFF" : fallbackHex);
-                previewBox.Background = new RadialGradientBrush(Color.FromArgb(115, c.R, c.G, c.B), (Color)ColorConverter.ConvertFromString("#090C14"));
+                string safeHex = string.IsNullOrEmpty(fallbackHex) ? "#5E8BFF" : fallbackHex;
+                Color c = (Color)ColorConverter.ConvertFromString(safeHex);
+                var grad = new RadialGradientBrush(Color.FromArgb(115, c.R, c.G, c.B), (Color)ColorConverter.ConvertFromString("#090C14"));
+                grad.Freeze();
+                previewBox.Background = grad;
                 previewBox.Child = new Ellipse
                 {
                     Width = 10,
                     Height = 10,
-                    Fill = new SolidColorBrush(c),
+                    Fill = UiIcons.FreezeBrush(safeHex),
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center
                 };
@@ -1099,7 +1248,7 @@ namespace LcdFusion.UI
                 RadiusY = 12,
                 Stroke = UiIcons.FreezeBrush("#24FFFFFF"),
                 StrokeThickness = 1,
-                StrokeDashArray = new DoubleCollection { 4, 3 },
+                StrokeDashArray = DashedStrokePattern,
                 Fill = Brushes.Transparent
             };
             container.Children.Add(dashRect);
@@ -1177,19 +1326,50 @@ namespace LcdFusion.UI
             return dot;
         }
 
-        private BitmapSource TryGetCachedThumb(string path)
+        private BitmapSource TryGetCachedThumb(string key)
         {
-            if (string.IsNullOrWhiteSpace(path)) return null;
-            BitmapSource cached;
-            return _thumbCache.TryGetValue(path, out cached) ? cached : null;
+            if (string.IsNullOrWhiteSpace(key)) return null;
+            LinkedListNode<ThumbCacheEntry> node;
+            if (!_thumbCache.TryGetValue(key, out node)) return null;
+            if (node != _thumbLru.First)
+            {
+                _thumbLru.Remove(node);
+                _thumbLru.AddFirst(node);
+            }
+            return node.Value.Bitmap;
+        }
+
+        private void PutCachedThumb(string key, BitmapSource bmp)
+        {
+            if (string.IsNullOrWhiteSpace(key) || bmp == null) return;
+            LinkedListNode<ThumbCacheEntry> existing;
+            if (_thumbCache.TryGetValue(key, out existing))
+            {
+                existing.Value.Bitmap = bmp;
+                if (existing != _thumbLru.First)
+                {
+                    _thumbLru.Remove(existing);
+                    _thumbLru.AddFirst(existing);
+                }
+                return;
+            }
+            while (_thumbCache.Count >= MaxThumbCacheCapacity && _thumbLru.Last != null)
+            {
+                LinkedListNode<ThumbCacheEntry> oldest = _thumbLru.Last;
+                _thumbLru.RemoveLast();
+                _thumbCache.Remove(oldest.Value.Key);
+            }
+            var node = new LinkedListNode<ThumbCacheEntry>(new ThumbCacheEntry { Key = key, Bitmap = bmp });
+            _thumbLru.AddFirst(node);
+            _thumbCache[key] = node;
         }
 
         internal void QueueAsyncThumbDecode(string path, Border targetBox, int gen)
         {
             if (string.IsNullOrWhiteSpace(path) || targetBox == null || gen != _gridGeneration || _failedThumbs.Contains(path))
                 return;
-            BitmapSource cached;
-            if (_thumbCache.TryGetValue(path, out cached))
+            BitmapSource cached = TryGetCachedThumb(path);
+            if (cached != null)
             {
                 ApplyThumbBrush(targetBox, cached);
                 return;
@@ -1281,8 +1461,7 @@ namespace LcdFusion.UI
                 _failedThumbs.Add(path);
                 return;
             }
-            if (_thumbCache.Count > 160) _thumbCache.Clear();
-            _thumbCache[path] = decoded;
+            PutCachedThumb(path, decoded);
             if (targets != null)
             {
                 for (int i = 0; i < targets.Count; i++)

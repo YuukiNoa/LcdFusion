@@ -55,9 +55,7 @@ namespace LcdFusion.UI
 
         public static bool ComputeSupportsBrightness(string screenKey, ILcdDriver driver)
         {
-            if (string.Equals(screenKey, ScreenKeys.BoWei, StringComparison.OrdinalIgnoreCase))
-                return true;
-            return driver != null && driver.Capabilities != null && driver.Capabilities.SupportsHardwareBrightness;
+            return driver != null && driver.Capabilities != null && driver.Capabilities.SupportsAnyBrightness;
         }
 
         public bool UpdatePreviewFromEngine(ContentEngine engine)
@@ -71,7 +69,8 @@ namespace LcdFusion.UI
             if (bgra == null || w <= 0 || h <= 0) return;
             if (PreviewBitmap == null || PreviewBitmap.PixelWidth != w || PreviewBitmap.PixelHeight != h)
             {
-                PreviewBitmap = new WriteableBitmap(w, h, 96, 96, PixelFormats.Bgra32, null);
+                // LCD frames are opaque; PixelFormats.Bgr32 avoids WPF per-frame alpha premultiplication.
+                PreviewBitmap = new WriteableBitmap(w, h, 96, 96, PixelFormats.Bgr32, null);
             }
             PreviewBitmap.WritePixels(new Int32Rect(0, 0, w, h), bgra, stride, 0);
         }

@@ -12,8 +12,9 @@ namespace LcdFusion.Drivers.Serial
     /// Handles 250-byte block padding (249B chunks + 0x00 separator), HELLO probe, BGRA full-frame and partial updates,
     /// 250-byte boundary split workaround, and needReSend resync.
     /// </summary>
-    internal sealed class SerialTuringRevCDriver : SerialPanelBase
+    internal sealed class SerialTuringRevCDriver : SerialPanelBase, IDynamicPanelDriver
     {
+        public event Action PanelChanged;
         public const ushort SleepVid = 0x1A86;
         public const ushort SleepPid = 0xCA21;
         public const ushort AwakeVid1 = 0x0525;
@@ -126,19 +127,26 @@ namespace LcdFusion.Drivers.Serial
                     ms.Write(bgra, fbOffset, rowBytes);
                 }
 
+                // Boundary workaround: avoid landing the 2-byte trailer EF 69 across a 249-byte chunk boundary.
+                // When (payloadLen + 2) % 249 == 1, EF sits at byte 248 and 69 at byte 249 (split by the 0x00 chunk terminator).
+                // Emit one redundant 1-pixel record BEFORE EF 69 (+10 bytes), shifting % 249 from 1 to 11 safely.
+                if (((int)ms.Length + 2) % ChunkPayload == 1 && region.Width > 0 && region.Height > 0)
+                {
+                    int fbOffset = (region.Y * width + region.X) * 4;
+                    ms.WriteByte((byte)((fbOffset >> 24) & 0xFF));
+                    ms.WriteByte((byte)((fbOffset >> 16) & 0xFF));
+                    ms.WriteByte((byte)((fbOffset >> 8) & 0xFF));
+                    ms.WriteByte((byte)(fbOffset & 0xFF));
+                    ms.WriteByte(0x00);
+                    ms.WriteByte(0x04);
+                    ms.Write(bgra, fbOffset, 4);
+                }
+
                 // Trailer EF 69
                 ms.WriteByte(0xEF);
                 ms.WriteByte(0x69);
 
-                byte[] raw = ms.ToArray();
-                // Boundary workaround: avoid landing the 2-byte trailer right across a 249-byte chunk boundary.
-                if (raw.Length % ChunkPayload == 1)
-                {
-                    byte[] padded = new byte[raw.Length + 1];
-                    Buffer.BlockCopy(raw, 0, padded, 0, raw.Length);
-                    raw = padded;
-                }
-                return Pack250Blocks(raw);
+                return Pack250Blocks(ms.ToArray());
             }
         }
 
@@ -150,10 +158,16 @@ namespace LcdFusion.Drivers.Serial
             int n = port.Read(reply, 0, reply.Length, 1000);
             if (n > 0)
             {
+                int prevW = NativeWidth, prevH = NativeHeight;
                 string text = Encoding.ASCII.GetString(reply, 0, n);
                 if (text.IndexOf("chs_5inch", StringComparison.OrdinalIgnoreCase) >= 0) { NativeWidth = 480; NativeHeight = 800; }
                 else if (text.IndexOf("chs_88inch", StringComparison.OrdinalIgnoreCase) >= 0) { NativeWidth = 480; NativeHeight = 1920; }
                 else if (text.IndexOf("chs_21inch", StringComparison.OrdinalIgnoreCase) >= 0) { NativeWidth = 480; NativeHeight = 480; }
+                if (NativeWidth != prevW || NativeHeight != prevH)
+                {
+                    Action handler = PanelChanged;
+                    if (handler != null) { try { handler(); } catch { } }
+                }
             }
         }
 
@@ -172,9 +186,9 @@ namespace LcdFusion.Drivers.Serial
                 : BuildPartialBoxPacket(bgra, width, height, region);
             port.Write(pkt, 0, pkt.Length);
 
-            // Check optional status reply for needReSend:1 -> force full frame resync on next push.
+            // Check optional status reply with short timeout (runs on AsyncDriverHost worker thread).
             byte[] status = new byte[64];
-            int n = port.Read(status, 0, status.Length, 100);
+            int n = port.Read(status, 0, status.Length, 15);
             if (n > 0)
             {
                 string s = Encoding.ASCII.GetString(status, 0, n);

@@ -5,7 +5,8 @@ using System.Threading;
 namespace LcdFusion.Drivers.Common
 {
     /// <summary>
-    /// Lightweight background keepalive scheduler that invokes a resend/heartbeat callback after idle intervals.
+    /// Timer-based keepalive scheduler (zero dedicated polling threads).
+    /// Invokes a resend/heartbeat callback after idle intervals and guarantees no overlapping callbacks or post-dispose firing.
     /// </summary>
     internal sealed class KeepaliveScheduler : IDisposable
     {
@@ -13,14 +14,14 @@ namespace LcdFusion.Drivers.Common
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private readonly int _intervalMs;
         private readonly Action _callback;
-        private readonly string _name;
-        private Thread _thread;
+        private Timer _timer;
         private long _lastActivityMs;
-        private volatile bool _running;
+        private int _inCallback;
+        private bool _running;
+        private bool _disposed;
 
         public KeepaliveScheduler(string name, int intervalMs, Action callback)
         {
-            _name = name ?? "LcdKeepalive";
             _intervalMs = Math.Max(100, intervalMs);
             _callback = callback ?? throw new ArgumentNullException("callback");
         }
@@ -30,6 +31,10 @@ namespace LcdFusion.Drivers.Common
             lock (_sync)
             {
                 _lastActivityMs = _clock.ElapsedMilliseconds;
+                if (_running && !_disposed && _timer != null)
+                {
+                    try { _timer.Change(_intervalMs, Timeout.Infinite); } catch { }
+                }
             }
         }
 
@@ -37,57 +42,84 @@ namespace LcdFusion.Drivers.Common
         {
             lock (_sync)
             {
-                if (_running) return;
+                if (_disposed || _running) return;
                 _running = true;
                 _lastActivityMs = _clock.ElapsedMilliseconds;
-                _thread = new Thread(Run) { IsBackground = true, Name = _name };
-                _thread.Start();
+                if (_timer == null)
+                    _timer = new Timer(OnTimerTick, null, _intervalMs, Timeout.Infinite);
+                else
+                    try { _timer.Change(_intervalMs, Timeout.Infinite); } catch { }
             }
         }
 
         public void Stop()
         {
-            Thread t;
             lock (_sync)
             {
                 _running = false;
-                t = _thread;
-                _thread = null;
-            }
-            if (t != null && t != Thread.CurrentThread)
-            {
-                try { t.Join(1000); } catch { }
+                if (_timer != null)
+                {
+                    try { _timer.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+                }
             }
         }
 
-        private void Run()
+        private void OnTimerTick(object state)
         {
-            int pollMs = Math.Max(50, Math.Min(200, _intervalMs / 4));
-            while (_running)
-            {
-                Thread.Sleep(pollMs);
-                if (!_running) break;
+            if (Interlocked.CompareExchange(ref _inCallback, 1, 0) != 0)
+                return;
 
-                bool due;
+            try
+            {
+                long remaining;
                 lock (_sync)
                 {
-                    due = (_clock.ElapsedMilliseconds - _lastActivityMs) >= _intervalMs;
-                }
-                if (due)
-                {
-                    try
+                    if (_disposed || !_running) return;
+                    long elapsed = _clock.ElapsedMilliseconds - _lastActivityMs;
+                    remaining = _intervalMs - elapsed;
+                    if (remaining > 10)
                     {
-                        _callback();
+                        try { _timer.Change((int)remaining, Timeout.Infinite); } catch { }
+                        return;
                     }
-                    catch { }
-                    Touch();
                 }
+
+                try
+                {
+                    _callback();
+                }
+                catch { }
+
+                lock (_sync)
+                {
+                    if (!_disposed && _running && _timer != null)
+                    {
+                        _lastActivityMs = _clock.ElapsedMilliseconds;
+                        try { _timer.Change(_intervalMs, Timeout.Infinite); } catch { }
+                    }
+                }
+            }
+            finally
+            {
+                Volatile.Write(ref _inCallback, 0);
             }
         }
 
         public void Dispose()
         {
-            Stop();
+            Timer t;
+            lock (_sync)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _running = false;
+                t = _timer;
+                _timer = null;
+            }
+            if (t != null)
+            {
+                try { t.Dispose(); } catch { }
+            }
         }
     }
 }

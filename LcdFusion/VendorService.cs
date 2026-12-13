@@ -1,7 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
+using System.Runtime.InteropServices;
 
 namespace LcdFusion
 {
@@ -14,66 +14,79 @@ namespace LcdFusion
         private const long CacheTtlMs = 3000;
         private static readonly Stopwatch CacheClock = Stopwatch.StartNew();
         private static readonly object CacheSync = new object();
-        private static long _mythCheckedMs = -CacheTtlMs;
+        private static long _lastScanMs = -CacheTtlMs;
         private static bool _mythRunning;
-        private static long _trccCheckedMs = -CacheTtlMs;
         private static bool _trccRunning;
 
         public static bool IsMythCoolRunning(bool forceRefresh = false)
         {
-            long now = CacheClock.ElapsedMilliseconds;
-            lock (CacheSync)
-            {
-                if (!forceRefresh && now - _mythCheckedMs < CacheTtlMs)
-                    return _mythRunning;
-            }
-            bool running = HasProcess("MythCool");
-            lock (CacheSync)
-            {
-                _mythRunning = running;
-                _mythCheckedMs = CacheClock.ElapsedMilliseconds;
-            }
-            return running;
+            RefreshSnapshotIfNeeded(forceRefresh);
+            lock (CacheSync) { return _mythRunning; }
         }
 
         public static bool IsTrccRunning(bool forceRefresh = false)
         {
+            RefreshSnapshotIfNeeded(forceRefresh);
+            lock (CacheSync) { return _trccRunning; }
+        }
+
+        private static void RefreshSnapshotIfNeeded(bool forceRefresh)
+        {
             long now = CacheClock.ElapsedMilliseconds;
             lock (CacheSync)
             {
-                if (!forceRefresh && now - _trccCheckedMs < CacheTtlMs)
-                    return _trccRunning;
+                if (!forceRefresh && now - _lastScanMs < CacheTtlMs)
+                    return;
             }
-            bool running = HasProcess("TRCC") || HasProcess("USBLCD") || HasProcess("USBLCDNEW");
+
+            bool myth = false;
+            bool trcc = false;
+            ScanConflictingProcesses(out myth, out trcc);
+
             lock (CacheSync)
             {
-                _trccRunning = running;
-                _trccCheckedMs = CacheClock.ElapsedMilliseconds;
+                _mythRunning = myth;
+                _trccRunning = trcc;
+                _lastScanMs = CacheClock.ElapsedMilliseconds;
             }
-            return running;
         }
 
-        private static bool HasProcess(string name)
+        // Single Win32 Toolhelp32 snapshot checks all 4 vendor processes in one pass instead of 4x Process.GetProcessesByName().
+        private static void ScanConflictingProcesses(out bool myth, out bool trcc)
         {
-            Process[] list = null;
+            myth = false;
+            trcc = false;
+            IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snap == IntPtr.Zero || snap == new IntPtr(-1))
+                return;
+
             try
             {
-                list = Process.GetProcessesByName(name);
-                return list.Length > 0;
-            }
-            catch
-            {
-                return false;
-            }
-            finally
-            {
-                if (list != null)
+                var entry = new PROCESSENTRY32W { dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W)) };
+                if (!Process32FirstW(snap, ref entry)) return;
+
+                do
                 {
-                    for (int i = 0; i < list.Length; i++)
+                    string exe = entry.szExeFile;
+                    if (!string.IsNullOrEmpty(exe))
                     {
-                        try { list[i].Dispose(); } catch { }
+                        if (!myth && string.Equals(exe, "MythCool.exe", StringComparison.OrdinalIgnoreCase))
+                            myth = true;
+                        else if (!trcc &&
+                            (string.Equals(exe, "TRCC.exe", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(exe, "USBLCD.exe", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(exe, "USBLCDNEW.exe", StringComparison.OrdinalIgnoreCase)))
+                            trcc = true;
+
+                        if (myth && trcc) break;
                     }
                 }
+                while (Process32NextW(snap, ref entry));
+            }
+            catch { }
+            finally
+            {
+                CloseHandle(snap);
             }
         }
 
@@ -92,15 +105,21 @@ namespace LcdFusion
             try
             {
                 if (!IsMythCoolRunning(true) && !IsTrccRunning(true)) return true;
-                var info = new ProcessStartInfo("taskkill.exe",
-                    "/F /IM MythCool.exe /IM TRCC.exe /IM USBLCD.exe /IM USBLCDNEW.exe");
-                info.UseShellExecute = true;
-                info.Verb = "runas";
-                info.WindowStyle = ProcessWindowStyle.Hidden;
+                var info = new ProcessStartInfo(
+                    Path.Combine(Environment.SystemDirectory, "taskkill.exe"),
+                    "/F /IM MythCool.exe /IM TRCC.exe /IM USBLCD.exe /IM USBLCDNEW.exe")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WorkingDirectory = Environment.SystemDirectory
+                };
                 using (var process = Process.Start(info))
                 {
                     if (process == null) return false;
-                    process.WaitForExit();
+                    if (!process.WaitForExit(8000))
+                    {
+                        try { process.Kill(); } catch { }
+                    }
                 }
                 System.Threading.Thread.Sleep(500);
                 return !IsMythCoolRunning(true) && !IsTrccRunning(true);
@@ -123,10 +142,42 @@ namespace LcdFusion
             try
             {
                 if (!File.Exists(path)) return false;
-                Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
-                return true;
+                using (Process p = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }))
+                {
+                    return p != null;
+                }
             }
             catch { return false; }
         }
+
+        private const uint TH32CS_SNAPPROCESS = 0x00000002;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct PROCESSENTRY32W
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
     }
 }

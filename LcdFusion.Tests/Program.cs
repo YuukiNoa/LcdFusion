@@ -22,7 +22,7 @@ namespace LcdFusion.Tests
         private static int Main()
         {
             Run("ProductCatalog_Has56PlusModels", TestProductCatalog);
-            Run("DeviceRegistry_MatchesAllFactories", TestDeviceRegistryMatching);
+            Run("DeviceRegistry_MatchesAll19Factories", TestDeviceRegistryMatching);
             Run("PixelEncoders_Rgb565_Bgr565_Bgr888_Clamp0xFF", TestPixelEncoders);
             Run("DirtyRegionTracker_MinimalBoundingBox", TestDirtyRegionTracker);
             Run("DesCrypto_CbcAndEcb", TestDesCrypto);
@@ -61,6 +61,22 @@ namespace LcdFusion.Tests
             Run("OverviewStage_CollapsedToVisiblePreservesCardHeight", TestOverviewCollapsedToVisiblePreservesCardHeight);
             Run("SensorService_SmootherRejectsCpuTempSpikesAndConverges", TestSensorSmoother);
             Run("WallpaperCatalog_SliderPrecisionMatchesWpeSchema", TestWallpaperSliderPrecision);
+            Run("RoundMask_NonSquarePreviewIsCentered", TestRoundMaskNonSquarePreviewCentered);
+            Run("SensorService_NaNResilienceAndCpuPowerScoring", TestSensorNaNAndCpuPowerScore);
+            Run("ProfileService_AtomicBackupRecoveryAndBlobStorage", TestProfileServiceAtomicAndSanitize);
+            Run("Drivers_ThermaltakeHongtaiTuringRevCAndCompositeDedup", TestDriverFixesRegressions);
+            Run("AsyncDriverHost_NonBlockingPushCoalesceAndPanelEvent", TestAsyncDriverHostNonBlockingAndBackoff);
+            Run("PixelEncoders_FastIntoAndTiledRotation", TestPixelEncodersFastPathsAndRotation);
+            Run("GifState_FrameSequenceAndPostSleepClamp", TestGifStateFrameSequenceAndSleepClamp);
+            Run("AutoStartService_TaskXmlAndMatcher", TestAutoStartXmlAndMatcher);
+            Run("WallpaperFrameSource_LogicalSizeAndResizeWatchdog", TestWallpaperLogicalSizeAndResizeWatchdog);
+            Run("WallpaperCatalog_SystemTextJsonTrailingCommaAndComments", TestWallpaperCatalogSystemTextJson);
+            Run("WallpaperIpc_SddlSharedMemoryAndWpeMockEndToEnd", TestWallpaperIpcSddlAndMockEndToEnd);
+            Run("AutoStart_DotNet8ExePathNotDll", TestAutoStartExePathNotDll);
+            Run("AsyncDriverHost_ContinuousRefreshAndBrightnessWake", TestAsyncDriverHostRefreshAndBrightnessWake);
+            Run("UsbValkyrieMs9132_UyvyAndBgr888FrameEncoding", TestUsbValkyrieMs9132FrameEncodingAndPanelConfig);
+            Run("UsbBoWeiWinUsb_BayerDitheredBgr565AndBrightness", TestUsbBoWeiWinUsbBayerAndBrightness);
+            Run("UsbThermalrightTrofeo_PacketizeAndVariantDetection", TestUsbThermalrightTrofeoPacketizeAndVariant);
 
             Console.WriteLine();
             Console.WriteLine("TOTAL: {0} passed, {1} failed", _passed, _failed);
@@ -78,8 +94,29 @@ namespace LcdFusion.Tests
             catch (Exception ex)
             {
                 _failed++;
-                Console.WriteLine("[FAIL] " + name + " -> " + ex.Message);
+                Console.WriteLine("[FAIL] " + name + " -> " + ex.ToString());
             }
+        }
+
+        private static void RunSta(Action body, int timeoutMs = 8000)
+        {
+            Exception caught = null;
+            var thread = new System.Threading.Thread(() =>
+            {
+                try
+                {
+                    body();
+                }
+                catch (Exception ex) { caught = ex; }
+                finally
+                {
+                    try { System.Windows.Threading.Dispatcher.CurrentDispatcher.InvokeShutdown(); } catch { }
+                }
+            });
+            thread.SetApartmentState(System.Threading.ApartmentState.STA);
+            thread.Start();
+            Assert(thread.Join(timeoutMs), "STA test thread timed out after " + timeoutMs + "ms");
+            if (caught != null) throw caught;
         }
 
         private static void Assert(bool cond, string msg)
@@ -101,6 +138,9 @@ namespace LcdFusion.Tests
         {
             var candidates = new List<DetectedHardwareCandidate>
             {
+                new DetectedHardwareCandidate { Vid = 0x345F, Pid = 0x9132, UsbSerial = "VK1", PnpDeviceId = @"USB\VID_345F&PID_9132\VK1", ConfigManagerErrorCode = 10 },
+                new DetectedHardwareCandidate { Vid = 0x374A, Pid = 0xA005, UsbSerial = "BW1", PnpDeviceId = @"USB\VID_374A&PID_A005\BW1" },
+                new DetectedHardwareCandidate { Vid = 0x0416, Pid = 0x5408, UsbSerial = "TR1", PnpDeviceId = @"USB\VID_0416&PID_5408\TR1" },
                 new DetectedHardwareCandidate { Vid = 0x1A86, Pid = 0x5722, PortName = "COM3", IsSerialPort = true, UsbSerial = "USB35INCHIPS" },
                 new DetectedHardwareCandidate { Vid = 0x1A86, Pid = 0x5722, PortName = "COM4", IsSerialPort = true, UsbSerial = "2017-2-25" },
                 new DetectedHardwareCandidate { Vid = 0x1A86, Pid = 0xCA21, PortName = "COM5", IsSerialPort = true, UsbSerial = "CT88INCH" },
@@ -120,10 +160,41 @@ namespace LcdFusion.Tests
             };
 
             List<DriverRegistration> regs = DeviceRegistry.MatchAll(candidates);
-            Assert(regs.Count == 16, "Expected 16 matched registrations, got " + regs.Count);
+            Assert(regs.Count == 19, "Expected 19 matched registrations across all factories, got " + regs.Count);
+
+            DriverRegistration valk = regs.Find(r => r.ProtocolId == UsbValkyrieMs9132Driver.ProtocolName);
+            Assert(valk != null && valk.ScreenKey == ScreenKeys.Valkyrie && valk.ErrorCode == 10,
+                "First Valkyrie registration must keep legacy ScreenKey 'valkyrie' and propagate ErrorCode");
+
+            DriverRegistration bowei = regs.Find(r => r.ProtocolId == UsbBoWeiWinUsbDriver.ProtocolName);
+            Assert(bowei != null && bowei.ScreenKey == ScreenKeys.BoWei,
+                "First BoWei registration must keep legacy ScreenKey 'bowei'");
+
+            DriverRegistration thermal = regs.Find(r => r.ProtocolId == UsbThermalrightTrofeoDriver.ProtocolName);
+            Assert(thermal != null && thermal.ScreenKey == ScreenKeys.Thermalright,
+                "First Thermalright Trofeo registration must keep legacy ScreenKey 'thermalright'");
 
             DriverRegistration udisp = regs.Find(r => r.ProtocolId == "usb-udisp");
             Assert(udisp != null && udisp.NeedsWinUsbBind, "udisp with error code 28 should flag NeedsWinUsbBind");
+
+            // Multi-instance check: 2nd unit of Valkyrie / BoWei / Thermalright gets "<key>:<serial>"
+            var multi = new List<DetectedHardwareCandidate>
+            {
+                new DetectedHardwareCandidate { Vid = 0x345F, Pid = 0x9132, UsbSerial = "VK1" },
+                new DetectedHardwareCandidate { Vid = 0x345F, Pid = 0x9132, UsbSerial = "VK2" },
+                new DetectedHardwareCandidate { Vid = 0x374A, Pid = 0xA005, UsbSerial = "BW1" },
+                new DetectedHardwareCandidate { Vid = 0x374A, Pid = 0xA005, UsbSerial = "BW2" },
+                new DetectedHardwareCandidate { Vid = 0x0416, Pid = 0x5408, UsbSerial = "TR1" },
+                new DetectedHardwareCandidate { Vid = 0x0416, Pid = 0x5408, UsbSerial = "TR2" },
+            };
+            List<DriverRegistration> multiRegs = DeviceRegistry.MatchAll(multi);
+            Assert(multiRegs.Count == 6, "Expected 6 registrations for 3x2 dual units, got " + multiRegs.Count);
+            Assert(multiRegs.Exists(r => r.ScreenKey == ScreenKeys.Valkyrie) && multiRegs.Exists(r => r.ScreenKey == ScreenKeys.Valkyrie + ":VK2"),
+                "Dual Valkyrie ScreenKeys mismatch");
+            Assert(multiRegs.Exists(r => r.ScreenKey == ScreenKeys.BoWei) && multiRegs.Exists(r => r.ScreenKey == ScreenKeys.BoWei + ":BW2"),
+                "Dual BoWei ScreenKeys mismatch");
+            Assert(multiRegs.Exists(r => r.ScreenKey == ScreenKeys.Thermalright) && multiRegs.Exists(r => r.ScreenKey == ScreenKeys.Thermalright + ":TR2"),
+                "Dual Thermalright ScreenKeys mismatch");
         }
 
         private static void TestPixelEncoders()
@@ -182,7 +253,7 @@ namespace LcdFusion.Tests
         {
             byte[] bgra = new byte[376 * 4 * 4];
             bgra[0] = 0xFF; bgra[1] = 0x80; bgra[2] = 0xFF; bgra[3] = 0xFF;
-            byte[] frame = ValkyrieDirectService.BuildBgr888Frame(bgra, 376, 4, clamp0xFF: true, frame: null);
+            byte[] frame = UsbValkyrieMs9132Driver.BuildBgr888Frame(bgra, 376, 4, clamp0xFF: true, frame: null);
             Assert(frame.Length == 8 + 376 * 4 * 3 + 8, "MS9132 BGR888 frame length mismatch");
             Assert(frame[0] == 0xFF && (frame[6] & 0x80) == 0x80, "MS9132 BGR888 header flag missing");
             Assert(frame[8] == 0xFE && frame[9] == 0x80 && frame[10] == 0xFE, "DS339 pixel clamp failed");
@@ -415,9 +486,14 @@ namespace LcdFusion.Tests
                 new[] { 1920, 462, 0 }
             };
 
+            Assert(DashboardRenderer.Presets.Length == 12, "Expected 12 built-in C# dashboard presets, got " + DashboardRenderer.Presets.Length);
+            Assert(DashboardRenderer.GetAllPresets().Count == 12, "GetAllPresets should return 12 built-in presets");
+            Assert(DashboardRenderer.NormalizeId("earth-3d") == DashboardRenderer.DefaultId, "Removed earth-3d must normalize to DefaultId");
+
             Color accent = Color.FromArgb(94, 139, 255);
             foreach (DashboardPresetInfo preset in DashboardRenderer.Presets)
             {
+                Assert(!string.Equals(preset.Id, "earth-3d", StringComparison.OrdinalIgnoreCase), "earth-3d must be removed");
                 for (int s = 0; s < sizes.Length; s++)
                 {
                     int w = sizes[s][0], h = sizes[s][1];
@@ -444,7 +520,21 @@ namespace LcdFusion.Tests
                     }
                 }
 
-                // Also verify null SensorReading does not throw
+                // Verify tiny canvas (24x24) and null/NaN SensorReading never throw (e.g. ThermalBars barW / RingGauge NaN)
+                var nanSensors = new SensorReading
+                {
+                    Available = true,
+                    HasCpuTemp = true, CpuTempC = double.NaN,
+                    HasCpuLoad = true, CpuLoad = double.PositiveInfinity,
+                    HasGpuTemp = true, GpuTempC = double.NaN,
+                    HasGpuLoad = true, GpuLoad = double.NaN,
+                    HasRamLoad = true, RamLoad = double.NaN,
+                    CpuCoreLoads = new double[] { double.NaN, 50, double.PositiveInfinity, 10 }
+                };
+                using (var tinyBmp = new Bitmap(24, 24, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                using (Graphics g = Graphics.FromImage(tinyBmp))
+                    DashboardRenderer.Render(g, preset.Id, nanSensors, accent, 24, 24, false);
+
                 using (var bmp = new Bitmap(240, 240, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
                 using (Graphics g = Graphics.FromImage(bmp))
                     DashboardRenderer.Render(g, preset.Id, null, accent, 240, 240, false);
@@ -565,14 +655,16 @@ namespace LcdFusion.Tests
 
         private static void TestThemeAndIconsValid()
         {
-            Exception caught = null;
-            var thread = new System.Threading.Thread(() =>
+            RunSta(() =>
             {
+                var engine = new ContentEngine();
+                TrayMenuWindow tray = null;
                 try
                 {
                     System.Windows.ResourceDictionary dict = Theme.Build();
                     Assert(dict != null && dict.Contains("Bg") && dict.Contains("GhostIconBtn") && dict.Contains("LedDotBtn") && dict.Contains("SegTabBtnActive"),
                         "Theme ResourceDictionary missing expected v2 keys");
+                    Assert(object.ReferenceEquals(dict, Theme.Shared), "Theme.Build() should reuse thread-local Theme.Shared");
 
                     string[] paths =
                     {
@@ -599,7 +691,6 @@ namespace LcdFusion.Tests
                     Assert(!led.IsPoweredOn, "LedDotButton state update failed");
 
                     // Instantiate and bind all redesigned views with real Theme resources
-                    var engine = new ContentEngine();
                     var vms = new List<LcdFusion.UI.ScreenViewModel>
                     {
                         new LcdFusion.UI.ScreenViewModel { ScreenKey = ScreenKeys.BoWei, ShortName = "BoWei", CanvasWidth = 480, CanvasHeight = 480, IsPoweredOn = true, SupportsBrightness = true, Brightness = 85 },
@@ -626,39 +717,29 @@ namespace LcdFusion.Tests
                     {
                         new TrayScreenItem { ScreenKey = ScreenKeys.BoWei, ShortName = "BoWei", IsPoweredOn = true }
                     };
-                    var tray = new TrayMenuWindow(trayItems, k => false, () => { }, () => { });
+                    tray = new TrayMenuWindow(trayItems, k => false, () => { }, () => { });
                     Assert(tray.Content != null, "TrayMenuWindow content missing");
                 }
-                catch (Exception ex) { caught = ex; }
+                finally
+                {
+                    if (tray != null) tray.SafeClose();
+                    engine.Shutdown();
+                }
             });
-            thread.SetApartmentState(System.Threading.ApartmentState.STA);
-            thread.Start();
-            thread.Join(5000);
-            if (caught != null) throw caught;
         }
 
         private static void TestLoopSleepAndPoweredOffFocusPreview()
         {
             // 1. Multi-preview idle dashboard (next preview due in 900ms) must sleep 50ms, NOT spin at 5ms
             int idleSleep = ContentEngine.ComputeLoopSleepMs(
-                now: 5000,
-                legacyPreviewActive: false, lastPreview: 0, previewInterval: 1000,
-                multiPreviewActive: true, multiPreviewWaitMs: 900, anyFastMultiPreview: false,
-                valkActive: false, lastValk: 0, valkInterval: int.MaxValue,
-                boweiActive: false, lastBoWei: 0, boweiInterval: int.MaxValue,
-                thermalActive: false, lastThermal: 0, thermalInterval: int.MaxValue,
-                dynamicWaitMs: long.MaxValue, anyFastDynamic: false);
+                streamWaitMs: long.MaxValue, anyFastStream: false,
+                previewActive: true, previewWaitMs: 900, anyFastPreview: false);
             Assert(idleSleep == 50, "Idle dashboard multi-preview should sleep 50ms, got " + idleSleep);
 
-            // 2. Dynamic screen streaming 30fps while minimized (no legacy targets, no preview) must sleep <= 12ms
+            // 2. Dynamic screen streaming 30fps while minimized (no preview) must sleep <= 12ms
             int dynFastSleep = ContentEngine.ComputeLoopSleepMs(
-                now: 5000,
-                legacyPreviewActive: false, lastPreview: 0, previewInterval: int.MaxValue,
-                multiPreviewActive: false, multiPreviewWaitMs: long.MaxValue, anyFastMultiPreview: false,
-                valkActive: false, lastValk: 0, valkInterval: int.MaxValue,
-                boweiActive: false, lastBoWei: 0, boweiInterval: int.MaxValue,
-                thermalActive: false, lastThermal: 0, thermalInterval: int.MaxValue,
-                dynamicWaitMs: 10, anyFastDynamic: true);
+                streamWaitMs: 10, anyFastStream: true,
+                previewActive: false, previewWaitMs: long.MaxValue, anyFastPreview: false);
             Assert(dynFastSleep <= 12 && dynFastSleep >= 4, "Fast dynamic stream should sleep 4..12ms, got " + dynFastSleep);
 
             // 3. Focused mode on a powered-off screen must NOT render unseen preview frames
@@ -709,54 +790,45 @@ namespace LcdFusion.Tests
 
         private static void TestOverviewRepairClosureAndLayout()
         {
-            Exception caught = null;
-            var thread = new System.Threading.Thread(() =>
+            RunSta(() =>
             {
-                try
+                System.Windows.ResourceDictionary dict = Theme.Build();
+                var overview = new LcdFusion.UI.OverviewStageView();
+                overview.Resources.MergedDictionaries.Add(dict);
+
+                bool releaseFired = false;
+                overview.ReleaseVendorClicked += () => { releaseFired = true; };
+
+                // Initial healthy screen
+                var vm1 = new LcdFusion.UI.ScreenViewModel
                 {
-                    System.Windows.ResourceDictionary dict = Theme.Build();
-                    var overview = new LcdFusion.UI.OverviewStageView();
-                    overview.Resources.MergedDictionaries.Add(dict);
+                    ScreenKey = ScreenKeys.Valkyrie,
+                    ShortName = "Valkyrie",
+                    CanvasWidth = 960,
+                    CanvasHeight = 360,
+                    IsPoweredOn = true,
+                    VendorConflictText = ""
+                };
+                overview.SetScreens(new List<LcdFusion.UI.ScreenViewModel> { vm1 }, true, false);
 
-                    bool releaseFired = false;
-                    overview.ReleaseVendorClicked += () => { releaseFired = true; };
+                // Update with NEW ScreenViewModel instance (same ScreenKey) now having a vendor conflict
+                var vm2 = new LcdFusion.UI.ScreenViewModel
+                {
+                    ScreenKey = ScreenKeys.Valkyrie,
+                    ShortName = "Valkyrie",
+                    CanvasWidth = 960,
+                    CanvasHeight = 360,
+                    IsPoweredOn = true,
+                    VendorConflictText = "Myth.Cool"
+                };
+                overview.SetScreens(new List<LcdFusion.UI.ScreenViewModel> { vm2 }, true, true);
 
-                    // Initial healthy screen
-                    var vm1 = new LcdFusion.UI.ScreenViewModel
-                    {
-                        ScreenKey = ScreenKeys.Valkyrie,
-                        ShortName = "Valkyrie",
-                        CanvasWidth = 960,
-                        CanvasHeight = 360,
-                        IsPoweredOn = true,
-                        VendorConflictText = ""
-                    };
-                    overview.SetScreens(new List<LcdFusion.UI.ScreenViewModel> { vm1 }, true, false);
-
-                    // Update with NEW ScreenViewModel instance (same ScreenKey) now having a vendor conflict
-                    var vm2 = new LcdFusion.UI.ScreenViewModel
-                    {
-                        ScreenKey = ScreenKeys.Valkyrie,
-                        ShortName = "Valkyrie",
-                        CanvasWidth = 960,
-                        CanvasHeight = 360,
-                        IsPoweredOn = true,
-                        VendorConflictText = "Myth.Cool"
-                    };
-                    overview.SetScreens(new List<LcdFusion.UI.ScreenViewModel> { vm2 }, true, true);
-
-                    // Find the visible repair button and click it
-                    var repairBtn = FindFirstVisibleButtonWithContent(overview, Loc.T("card.releaseBusy"));
-                    Assert(repairBtn != null, "Expected visible repair button after VendorConflictText updated");
-                    repairBtn.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
-                    Assert(releaseFired, "Clicking repair button after in-place model update must invoke ReleaseVendorClicked");
-                }
-                catch (Exception ex) { caught = ex; }
+                // Find the visible repair button and click it
+                var repairBtn = FindFirstVisibleButtonWithContent(overview, Loc.T("card.releaseBusy"));
+                Assert(repairBtn != null, "Expected visible repair button after VendorConflictText updated");
+                repairBtn.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                Assert(releaseFired, "Clicking repair button after in-place model update must invoke ReleaseVendorClicked");
             });
-            thread.SetApartmentState(System.Threading.ApartmentState.STA);
-            thread.Start();
-            thread.Join(5000);
-            if (caught != null) throw caught;
         }
 
         private static System.Windows.Controls.Button FindFirstVisibleButtonWithContent(System.Windows.DependencyObject root, string text)
@@ -794,89 +866,79 @@ namespace LcdFusion.Tests
 
         private static void TestComboBoxClipsLongLabelWithEllipsis()
         {
-            Exception caught = null;
-            var thread = new System.Threading.Thread(() =>
+            RunSta(() =>
             {
-                try
+                System.Windows.ResourceDictionary dict = Theme.Build();
+                var combo = new System.Windows.Controls.ComboBox { Width = 152 };
+                combo.Resources.MergedDictionaries.Add(dict);
+                combo.Items.Add("Auto");
+                combo.Items.Add("NVIDIA GeForce RTX 4090 Laptop GPU (Discrete PCIe x16 High-Performance)");
+                combo.SelectedIndex = 0;
+
+                combo.ApplyTemplate();
+                combo.Measure(new System.Windows.Size(152, 28));
+                combo.Arrange(new System.Windows.Rect(0, 0, 152, 28));
+                combo.UpdateLayout();
+
+                // Switch from short item to long GPU name and verify clipping + ellipsis
+                combo.SelectedIndex = 1;
+                combo.Measure(new System.Windows.Size(152, 28));
+                combo.Arrange(new System.Windows.Rect(0, 0, 152, 28));
+                combo.UpdateLayout();
+
+                var presenter = FindVisualChild<System.Windows.Controls.ContentPresenter>(combo);
+                Assert(presenter != null, "ComboBox template missing ContentPresenter");
+
+                var clipBorder = System.Windows.Media.VisualTreeHelper.GetParent(presenter) as System.Windows.Controls.Border;
+                Assert(clipBorder != null && clipBorder.ClipToBounds, "ComboBox ContentPresenter must be inside a ClipToBounds=True Border");
+                Assert(clipBorder.ActualWidth <= 119.5 && clipBorder.ActualWidth > 0,
+                    "ComboBox clip border width out of bounds: " + clipBorder.ActualWidth);
+
+                var tb = FindVisualChild<System.Windows.Controls.TextBlock>(presenter);
+                Assert(tb != null, "ComboBox ContentPresenter did not render a TextBlock for string item");
+                Assert(tb.TextTrimming == System.Windows.TextTrimming.CharacterEllipsis,
+                    "ComboBox TextBlock must use CharacterEllipsis, got " + tb.TextTrimming);
+                Assert(tb.TextWrapping == System.Windows.TextWrapping.NoWrap,
+                    "ComboBox TextBlock must use NoWrap");
+                Assert(tb.ActualWidth <= 119.5,
+                    "ComboBox TextBlock overflowed closed width: " + tb.ActualWidth);
+
+                // Verify Foreground template binding propagates to closed TextBlock
+                var customFg = System.Windows.Media.Brushes.Cyan;
+                combo.Foreground = customFg;
+                combo.UpdateLayout();
+                Assert(object.ReferenceEquals(System.Windows.Documents.TextElement.GetForeground(presenter), customFg),
+                    "ComboBox ContentPresenter must respect TemplateBinding Foreground");
+
+                // Verify unconstrained ComboBox inside a 280px ScrollViewer (EditDrawerView WPE combo pattern)
+                var scroll = new System.Windows.Controls.ScrollViewer
                 {
-                    System.Windows.ResourceDictionary dict = Theme.Build();
-                    var combo = new System.Windows.Controls.ComboBox { Width = 152 };
-                    combo.Resources.MergedDictionaries.Add(dict);
-                    combo.Items.Add("Auto");
-                    combo.Items.Add("NVIDIA GeForce RTX 4090 Laptop GPU (Discrete PCIe x16 High-Performance)");
-                    combo.SelectedIndex = 0;
+                    Width = 280,
+                    Height = 120,
+                    HorizontalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Disabled,
+                    VerticalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Auto
+                };
+                scroll.Resources.MergedDictionaries.Add(dict);
+                var stack = new System.Windows.Controls.StackPanel();
+                var stretchCombo = new System.Windows.Controls.ComboBox();
+                stretchCombo.Items.Add("Ultra Long Wallpaper Engine Combo Property Option Label That Must Never Overflow The Drawer");
+                stretchCombo.SelectedIndex = 0;
+                stack.Children.Add(stretchCombo);
+                scroll.Content = stack;
+                scroll.Measure(new System.Windows.Size(280, 120));
+                scroll.Arrange(new System.Windows.Rect(0, 0, 280, 120));
+                scroll.UpdateLayout();
 
-                    combo.ApplyTemplate();
-                    combo.Measure(new System.Windows.Size(152, 28));
-                    combo.Arrange(new System.Windows.Rect(0, 0, 152, 28));
-                    combo.UpdateLayout();
-
-                    // Switch from short item to long GPU name and verify clipping + ellipsis
-                    combo.SelectedIndex = 1;
-                    combo.Measure(new System.Windows.Size(152, 28));
-                    combo.Arrange(new System.Windows.Rect(0, 0, 152, 28));
-                    combo.UpdateLayout();
-
-                    var presenter = FindVisualChild<System.Windows.Controls.ContentPresenter>(combo);
-                    Assert(presenter != null, "ComboBox template missing ContentPresenter");
-
-                    var clipBorder = System.Windows.Media.VisualTreeHelper.GetParent(presenter) as System.Windows.Controls.Border;
-                    Assert(clipBorder != null && clipBorder.ClipToBounds, "ComboBox ContentPresenter must be inside a ClipToBounds=True Border");
-                    Assert(clipBorder.ActualWidth <= 119.5 && clipBorder.ActualWidth > 0,
-                        "ComboBox clip border width out of bounds: " + clipBorder.ActualWidth);
-
-                    var tb = FindVisualChild<System.Windows.Controls.TextBlock>(presenter);
-                    Assert(tb != null, "ComboBox ContentPresenter did not render a TextBlock for string item");
-                    Assert(tb.TextTrimming == System.Windows.TextTrimming.CharacterEllipsis,
-                        "ComboBox TextBlock must use CharacterEllipsis, got " + tb.TextTrimming);
-                    Assert(tb.TextWrapping == System.Windows.TextWrapping.NoWrap,
-                        "ComboBox TextBlock must use NoWrap");
-                    Assert(tb.ActualWidth <= 119.5,
-                        "ComboBox TextBlock overflowed closed width: " + tb.ActualWidth);
-
-                    // Verify Foreground template binding propagates to closed TextBlock
-                    var customFg = System.Windows.Media.Brushes.Cyan;
-                    combo.Foreground = customFg;
-                    combo.UpdateLayout();
-                    Assert(object.ReferenceEquals(System.Windows.Documents.TextElement.GetForeground(presenter), customFg),
-                        "ComboBox ContentPresenter must respect TemplateBinding Foreground");
-
-                    // Verify unconstrained ComboBox inside a 280px ScrollViewer (EditDrawerView WPE combo pattern)
-                    var scroll = new System.Windows.Controls.ScrollViewer
-                    {
-                        Width = 280,
-                        Height = 120,
-                        HorizontalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Disabled,
-                        VerticalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Auto
-                    };
-                    scroll.Resources.MergedDictionaries.Add(dict);
-                    var stack = new System.Windows.Controls.StackPanel();
-                    var stretchCombo = new System.Windows.Controls.ComboBox();
-                    stretchCombo.Items.Add("Ultra Long Wallpaper Engine Combo Property Option Label That Must Never Overflow The Drawer");
-                    stretchCombo.SelectedIndex = 0;
-                    stack.Children.Add(stretchCombo);
-                    scroll.Content = stack;
-                    scroll.Measure(new System.Windows.Size(280, 120));
-                    scroll.Arrange(new System.Windows.Rect(0, 0, 280, 120));
-                    scroll.UpdateLayout();
-
-                    Assert(stretchCombo.ActualWidth <= 280.5, "Unconstrained ComboBox overflowed parent ScrollViewer: " + stretchCombo.ActualWidth);
-                    var stretchTb = FindVisualChild<System.Windows.Controls.TextBlock>(FindVisualChild<System.Windows.Controls.ContentPresenter>(stretchCombo));
-                    Assert(stretchTb != null && stretchTb.TextTrimming == System.Windows.TextTrimming.CharacterEllipsis && stretchTb.ActualWidth <= 247.5,
-                        "Unconstrained ComboBox TextBlock did not trim cleanly inside 280px container");
-                }
-                catch (Exception ex) { caught = ex; }
+                Assert(stretchCombo.ActualWidth <= 280.5, "Unconstrained ComboBox overflowed parent ScrollViewer: " + stretchCombo.ActualWidth);
+                var stretchTb = FindVisualChild<System.Windows.Controls.TextBlock>(FindVisualChild<System.Windows.Controls.ContentPresenter>(stretchCombo));
+                Assert(stretchTb != null && stretchTb.TextTrimming == System.Windows.TextTrimming.CharacterEllipsis && stretchTb.ActualWidth <= 247.5,
+                    "Unconstrained ComboBox TextBlock did not trim cleanly inside 280px container");
             });
-            thread.SetApartmentState(System.Threading.ApartmentState.STA);
-            thread.Start();
-            thread.Join(5000);
-            if (caught != null) throw caught;
         }
 
         private static void TestEditDrawerFlushAndBoundedThumbQueue()
         {
-            Exception caught = null;
-            var thread = new System.Threading.Thread(() =>
+            RunSta(() =>
             {
                 var engine = new ContentEngine();
                 try
@@ -1073,17 +1135,11 @@ namespace LcdFusion.Tests
                     Assert(reattachedBox.Background is System.Windows.Media.ImageBrush,
                         "Re-requested in-flight thumbnail did not deliver decoded ImageBrush to new generation Border");
                 }
-                catch (Exception ex) { caught = ex; }
                 finally
                 {
                     engine.Shutdown();
-                    System.Windows.Threading.Dispatcher.CurrentDispatcher.InvokeShutdown();
                 }
-            });
-            thread.SetApartmentState(System.Threading.ApartmentState.STA);
-            thread.Start();
-            thread.Join(8000);
-            if (caught != null) throw caught;
+            }, 10000);
         }
 
         private static void PumpDispatcherOnce()
@@ -1097,12 +1153,9 @@ namespace LcdFusion.Tests
 
         private static void TestOverviewStageUpdateAllCardBezels()
         {
-            Exception caught = null;
-            var thread = new System.Threading.Thread(() =>
+            RunSta(() =>
             {
-                try
-                {
-                    System.Windows.ResourceDictionary dict = Theme.Build();
+                System.Windows.ResourceDictionary dict = Theme.Build();
                     var overview = new LcdFusion.UI.OverviewStageView();
                     overview.Resources.MergedDictionaries.Add(dict);
 
@@ -1192,23 +1245,14 @@ namespace LcdFusion.Tests
                     overview.UpdateLayout();
                     Assert(object.ReferenceEquals(content3.Clip, multiClipBefore),
                         "Vertical-only resize in multi-row mode should not reallocate bezel clip geometry");
-                }
-                catch (Exception ex) { caught = ex; }
             });
-            thread.SetApartmentState(System.Threading.ApartmentState.STA);
-            thread.Start();
-            thread.Join(5000);
-            if (caught != null) throw caught;
         }
 
         private static void TestOverviewCollapsedToVisiblePreservesCardHeight()
         {
-            Exception caught = null;
-            var thread = new System.Threading.Thread(() =>
+            RunSta(() =>
             {
-                try
-                {
-                    System.Windows.ResourceDictionary dict = Theme.Build();
+                System.Windows.ResourceDictionary dict = Theme.Build();
                     var overview = new LcdFusion.UI.OverviewStageView();
                     overview.Resources.MergedDictionaries.Add(dict);
 
@@ -1258,13 +1302,7 @@ namespace LcdFusion.Tests
                     overview.Visibility = System.Windows.Visibility.Visible;
                     overview.Measure(new System.Windows.Size(1000, 650));
                     Assert(root0.Height == 602.0, "MeasureOverride should update card height to 602px before Arrange, got " + root0.Height);
-                }
-                catch (Exception ex) { caught = ex; }
             });
-            thread.SetApartmentState(System.Threading.ApartmentState.STA);
-            thread.Start();
-            thread.Join(5000);
-            if (caught != null) throw caught;
         }
 
         private static void TestSensorSmoother()
@@ -1358,6 +1396,1123 @@ namespace LcdFusion.Tests
             finally
             {
                 try { Directory.Delete(dir, true); } catch { }
+            }
+        }
+
+        private static System.Windows.Media.Imaging.WriteableBitmap CreateCenteredCircleTestBitmap(int w, int h)
+        {
+            var wb = new System.Windows.Media.Imaging.WriteableBitmap(w, h, 96, 96, System.Windows.Media.PixelFormats.Bgra32, null);
+            int stride = w * 4;
+            byte[] buf = new byte[stride * h];
+            double cx = w * 0.5;
+            double cy = h * 0.5;
+            double r = Math.Min(w, h) * 0.5 - 1.0;
+            double r2 = r * r;
+            for (int y = 0; y < h; y++)
+            {
+                double dy = (y + 0.5) - cy;
+                for (int x = 0; x < w; x++)
+                {
+                    double dx = (x + 0.5) - cx;
+                    int idx = y * stride + x * 4;
+                    bool inside = (dx * dx + dy * dy) <= r2;
+                    buf[idx + 0] = 0;
+                    buf[idx + 1] = inside ? (byte)255 : (byte)0; // bright green inside circle, black outside
+                    buf[idx + 2] = 0;
+                    buf[idx + 3] = 255;
+                }
+            }
+            wb.WritePixels(new System.Windows.Int32Rect(0, 0, w, h), buf, stride, 0);
+            return wb;
+        }
+
+        private static void AssertBezelCircleIsCenteredGreen(System.Windows.Controls.Border bezel, string label)
+        {
+            int rw = Math.Max(1, (int)Math.Round(bezel.ActualWidth));
+            int rh = Math.Max(1, (int)Math.Round(bezel.ActualHeight));
+            var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(rw, rh, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+            var dv = new System.Windows.Media.DrawingVisual();
+            using (System.Windows.Media.DrawingContext dc = dv.RenderOpen())
+            {
+                var vb = new System.Windows.Media.VisualBrush(bezel) { Stretch = System.Windows.Media.Stretch.None };
+                dc.DrawRectangle(vb, null, new System.Windows.Rect(0, 0, rw, rh));
+            }
+            rtb.Render(dv);
+
+            int stride = rw * 4;
+            byte[] px = new byte[stride * rh];
+            rtb.CopyPixels(px, stride, 0);
+
+            int cx = rw / 2;
+            int cy = rh / 2;
+            int offset = Math.Max(4, (int)(Math.Min(rw, rh) * 0.28));
+            int[,] pts = new int[,]
+            {
+                { cx, cy },
+                { cx - offset, cy },
+                { cx + offset, cy },
+                { cx, cy - offset },
+                { cx, cy + offset }
+            };
+            for (int i = 0; i < pts.GetLength(0); i++)
+            {
+                int x = pts[i, 0];
+                int y = pts[i, 1];
+                int idx = y * stride + x * 4;
+                byte g = px[idx + 1];
+                Assert(g > 200, label + " pixel (" + x + "," + y + ") expected green>200, got G=" + g);
+            }
+        }
+
+        private static void TestRoundMaskNonSquarePreviewCentered()
+        {
+            RunSta(() =>
+            {
+                    System.Windows.ResourceDictionary dict = Theme.Build();
+                    int[,] sizes = new int[,] { { 960, 360 }, { 360, 960 } };
+
+                    for (int s = 0; s < sizes.GetLength(0); s++)
+                    {
+                        int cw = sizes[s, 0];
+                        int ch = sizes[s, 1];
+                        var wb = CreateCenteredCircleTestBitmap(cw, ch);
+                        var vm = new LcdFusion.UI.ScreenViewModel
+                        {
+                            ScreenKey = ScreenKeys.Valkyrie,
+                            ShortName = "Valkyrie",
+                            CanvasWidth = cw,
+                            CanvasHeight = ch,
+                            IsPoweredOn = true,
+                            RoundMask = true,
+                            PreviewBitmap = wb
+                        };
+
+                        // 1. FocusStageView
+                        var focus = new LcdFusion.UI.FocusStageView();
+                        focus.Resources.MergedDictionaries.Add(dict);
+                        focus.Bind(vm, null);
+                        focus.Measure(new System.Windows.Size(700, 560));
+                        focus.Arrange(new System.Windows.Rect(0, 0, 700, 560));
+                        focus.UpdateLayout();
+                        var focusBezel = (System.Windows.Controls.Border)typeof(LcdFusion.UI.FocusStageView)
+                            .GetField("_bezel", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(focus);
+                        AssertBezelCircleIsCenteredGreen(focusBezel, "FocusStageView " + cw + "x" + ch);
+
+                        // 2. OverviewStageView
+                        var overview = new LcdFusion.UI.OverviewStageView();
+                        overview.Resources.MergedDictionaries.Add(dict);
+                        overview.SetScreens(new List<LcdFusion.UI.ScreenViewModel> { vm }, hasInitialScan: true, vendorBusy: false);
+                        overview.Measure(new System.Windows.Size(700, 560));
+                        overview.Arrange(new System.Windows.Rect(0, 0, 700, 560));
+                        overview.UpdateLayout();
+                        var cards = (System.Collections.IList)typeof(LcdFusion.UI.OverviewStageView)
+                            .GetField("_cards", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(overview);
+                        var ovBezel = (System.Windows.Controls.Border)cards[0].GetType().GetField("Bezel").GetValue(cards[0]);
+                        AssertBezelCircleIsCenteredGreen(ovBezel, "OverviewStageView " + cw + "x" + ch);
+                    }
+            }, 10000);
+        }
+
+        private static void TestSensorNaNAndCpuPowerScore()
+        {
+            // 1. ScoreCpuPowerName rejects unknown sensors (returns 0, not picked over Package/PPT)
+            Assert(SensorService.ScoreCpuPowerName("cpu package") == 3, "CPU Package should score 3");
+            Assert(SensorService.ScoreCpuPowerName("package power") == 2, "Package substring should score 2");
+            Assert(SensorService.ScoreCpuPowerName("cpu ppt") == 1, "PPT should score 1");
+            Assert(SensorService.ScoreCpuPowerName("dram") == 0, "Unrelated DRAM power sensor must score 0");
+            Assert(SensorService.ScoreCpuPowerName("core #0") == 0, "Core power sensor must score 0");
+
+            // 2. SensorSmoother tolerates NaN / Infinity without poisoning state
+            var smoother = new SensorService.SensorSmoother();
+            var r0 = new SensorReading { Available = true, HasCpuTemp = true, CpuTempC = 50.0, HasCpuLoad = true, CpuLoad = 25.0 };
+            smoother.Apply(r0, 1000);
+
+            var rNan = new SensorReading
+            {
+                Available = true,
+                HasCpuTemp = true, CpuTempC = double.NaN,
+                HasCpuLoad = true, CpuLoad = double.PositiveInfinity
+            };
+            smoother.Apply(rNan, 2500);
+            Assert(!double.IsNaN(rNan.CpuTempC) && !double.IsInfinity(rNan.CpuTempC) && Math.Abs(rNan.CpuTempC - 50.0) < 0.1,
+                "NaN CPU temp must not poison smoother, got " + rNan.CpuTempC);
+            Assert(!double.IsNaN(rNan.CpuLoad) && !double.IsInfinity(rNan.CpuLoad),
+                "Infinity CPU load must not poison smoother, got " + rNan.CpuLoad);
+        }
+
+        private static void TestProfileServiceAtomicAndSanitize()
+        {
+            // 1. GetRoundMask / GetRotation / GetBrightness are pure read-only (never mutate ScreenSettings)
+            var s = new AppSettings();
+            Assert(s.ScreenSettings.Count == 0, "Fresh AppSettings should have 0 entries");
+            bool rm = s.GetRoundMask("usb-test:1");
+            int rot = s.GetRotation("usb-test:1");
+            int br = s.GetBrightness("usb-test:1");
+            Assert(!rm && rot == 0 && br == 100 && s.ScreenSettings.Count == 0,
+                "Read-only getters must not mutate ScreenSettings list");
+
+            s.SetBrightness("usb-test:1", 75);
+            AppSettings clone = s.DeepCloneForSave();
+            s.SetBrightness("usb-test:1", 20);
+            Assert(clone.GetBrightness("usb-test:1") == 75, "DeepCloneForSave must isolate subsequent UI mutations");
+
+            // 2. Safe filename sanitization handles whitespace and Windows reserved device names
+            MethodInfo safeMethod = typeof(ProfileService).GetMethod("Safe", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert(safeMethod != null, "ProfileService.Safe missing");
+            Assert((string)safeMethod.Invoke(null, new object[] { "   " }) == "profile", "Whitespace name should normalize to profile");
+            Assert(((string)safeMethod.Invoke(null, new object[] { "CON" })).StartsWith("_"), "Reserved name CON must be prefixed");
+            Assert(((string)safeMethod.Invoke(null, new object[] { "nul." })).StartsWith("_"), "Reserved name nul. must be prefixed");
+
+            // 3. Atomic XML write + .bak recovery on primary corruption
+            string tmpDir = Path.Combine(Path.GetTempPath(), "LcdFusionProfileTest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                string xmlPath = Path.Combine(tmpDir, "test-settings.xml");
+                var v1 = new AppSettings { Lang = "en", BoWeiBrightness = 66 };
+                var v2 = new AppSettings { Lang = "zh", BoWeiBrightness = 88 };
+                Assert(ProfileService.WriteXmlAtomic(xmlPath, v1), "First atomic write failed");
+                Assert(ProfileService.WriteXmlAtomic(xmlPath, v2), "Second atomic write failed");
+                Assert(File.Exists(xmlPath + ".bak"), "Expected .bak file after overwrite");
+
+                // Corrupt primary XML and verify fallback recovers v1 from .bak
+                File.WriteAllText(xmlPath, "<corrupt-xml");
+                AppSettings recovered = ProfileService.ReadXmlWithFallback<AppSettings>(xmlPath);
+                Assert(recovered != null && recovered.BoWeiBrightness == 66 && recovered.Lang == "en",
+                    "ReadXmlWithFallback did not recover .bak backup");
+
+                // 4. Content-addressed media blob save/load + path traversal rejection (isolated in temp dir)
+                string mediaDir = Path.Combine(tmpDir, "media");
+                byte[] sample = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 };
+                string blobRef = ProfileService.SaveMediaBlobInto(mediaDir, sample, "test.png");
+                Assert(!string.IsNullOrEmpty(blobRef) && blobRef.EndsWith(".png"), "SaveMediaBlobInto failed");
+                byte[] loaded = ProfileService.LoadMediaBlobFrom(mediaDir, blobRef);
+                Assert(loaded != null && loaded.Length == sample.Length && loaded[7] == 8, "LoadMediaBlobFrom mismatch");
+                Assert(ProfileService.LoadMediaBlobFrom(mediaDir, "..\\test-settings.xml") == null, "LoadMediaBlobFrom must reject path traversal");
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
+
+        private static void TestDriverFixesRegressions()
+        {
+            // 1. Thermaltake BuildControlReport with oversized body must not throw IndexOutOfRangeException
+            string longBody = new string('A', 2000);
+            byte[] ctrl = UsbThermaltakeDriver.BuildControlReport("POST cfg 1", longBody, 1);
+            Assert(ctrl.Length == 1024 && ctrl[0] == 0x5A, "Oversized Thermaltake control report failed");
+
+            // 2. Hongtai BuildPictureFrame rejects oversized JPEG (> 65530B) instead of overflowing 16-bit length
+            bool threw = false;
+            try { SerialHongtaiDriver.BuildPictureFrame(new byte[70000]); }
+            catch (ArgumentException) { threw = true; }
+            Assert(threw, "Hongtai BuildPictureFrame must reject JPEG > 65530 bytes");
+
+            // 3. Turing rev.C 250-byte boundary workaround: 58-pixel single row -> 10 + 6 + 232 = 248B -> (248+2)%249 == 1
+            //    Must emit redundant 1-pixel record BEFORE EF 69 so EF 69 is never split across block terminator 0x00!
+            byte[] bgra = new byte[64 * 4 * 4];
+            byte[] packed = SerialTuringRevCDriver.BuildPartialBoxPacket(bgra, 64, 4, new Rectangle(0, 0, 58, 1));
+            Assert(packed.Length == 500, "Expected 2 packed 250-byte blocks, got " + packed.Length);
+            Assert(packed[249] == 0x00 && packed[499] == 0x00, "Chunk terminators missing");
+            Assert(!(packed[248] == 0xEF && packed[250] == 0x69), "EF 69 trailer was split across 250-byte chunk boundary!");
+            bool foundContiguousTrailer = false;
+            for (int i = 250; i < 498; i++)
+            {
+                if (packed[i] == 0xEF && packed[i + 1] == 0x69) { foundContiguousTrailer = true; break; }
+            }
+            Assert(foundContiguousTrailer, "Contiguous EF 69 trailer missing in second 250-byte block");
+
+            // 4. Composite USB+HID candidate deduplication merges sibling PnP entries into a single device
+            var raw = new List<DetectedHardwareCandidate>
+            {
+                new DetectedHardwareCandidate { Vid = 0x0416, Pid = 0x5302, PnpDeviceId = @"USB\VID_0416&PID_5302\TR_SN1", UsbSerial = "TR_SN1", IsHid = false },
+                new DetectedHardwareCandidate { Vid = 0x0416, Pid = 0x5302, PnpDeviceId = @"HID\VID_0416&PID_5302&MI_00\7&1234", UsbSerial = "", IsHid = true }
+            };
+            List<DetectedHardwareCandidate> deduped = DeviceService.DeduplicateCompositeCandidates(raw);
+            Assert(deduped.Count == 1 && deduped[0].UsbSerial == "TR_SN1",
+                "Composite USB+HID entries should deduplicate to 1 candidate, got " + deduped.Count);
+        }
+
+        private sealed class FakeSlowDriver : ILcdDriver, IDynamicPanelDriver
+        {
+            public string ScreenKey { get { return "fake:slow"; } }
+            public string DisplayName { get { return "FakeSlow"; } }
+            public string ProtocolId { get { return "fake"; } }
+            public string SerialNumber { get { return "FAKE001"; } }
+            public int NativeWidth { get; set; }
+            public int NativeHeight { get; set; }
+            public DriverCapabilities Capabilities { get { return new DriverCapabilities { DefaultFps = 30, StreamIntervalMs = 33 }; } }
+            public bool IsConnected { get; private set; }
+            public int Brightness { get; private set; }
+            public int PushCount;
+            public byte LastFirstPixel;
+            public event Action PanelChanged;
+
+            public FakeSlowDriver() { NativeWidth = 16; NativeHeight = 16; Brightness = 100; }
+
+            public DirectSendResult PushBgra(byte[] bgra, int width, int height, Rectangle? dirtyRegion = null)
+            {
+                IsConnected = true;
+                System.Threading.Thread.Sleep(60);
+                if (bgra != null && bgra.Length > 0) LastFirstPixel = bgra[0];
+                System.Threading.Interlocked.Increment(ref PushCount);
+                return new DirectSendResult(true, "ok");
+            }
+
+            public DirectSendResult PushBitmap(Bitmap bitmap) { return new DirectSendResult(true, "ok"); }
+            public void SetBrightness(int percent) { Brightness = percent; }
+            public void ScreenOff() { }
+            public void Stop() { IsConnected = false; }
+            public void Dispose() { IsConnected = false; }
+            public void RaisePanelChanged() { if (PanelChanged != null) PanelChanged(); }
+        }
+
+        private static void TestAsyncDriverHostNonBlockingAndBackoff()
+        {
+            var inner = new FakeSlowDriver();
+            using (var host = new AsyncDriverHost(inner))
+            {
+                bool panelFired = false;
+                host.PanelChanged += () => { panelFired = true; };
+                inner.RaisePanelChanged();
+                Assert(panelFired, "AsyncDriverHost did not forward PanelChanged event");
+
+                byte[] f1 = new byte[16 * 16 * 4]; f1[0] = 11;
+                byte[] f2 = new byte[16 * 16 * 4]; f2[0] = 22;
+                byte[] f3 = new byte[16 * 16 * 4]; f3[0] = 33;
+
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                Assert(host.PushBgra(f1, 16, 16).Success, "Push 1 failed");
+                Assert(host.PushBgra(f2, 16, 16).Success, "Push 2 failed");
+                Assert(host.PushBgra(f3, 16, 16).Success, "Push 3 failed");
+                sw.Stop();
+                Assert(sw.ElapsedMilliseconds < 40, "AsyncDriverHost.PushBgra blocked caller for " + sw.ElapsedMilliseconds + "ms");
+
+                var wait = System.Diagnostics.Stopwatch.StartNew();
+                while (wait.ElapsedMilliseconds < 1500 && inner.LastFirstPixel != 33)
+                    System.Threading.Thread.Sleep(15);
+                Assert(inner.LastFirstPixel == 33, "Expected latest coalesced frame (33), got " + inner.LastFirstPixel);
+            }
+        }
+
+        private static void TestPixelEncodersFastPathsAndRotation()
+        {
+            int w = 2, h = 3;
+            byte[] src = new byte[w * h * 4];
+            for (int y = 0; y < h; y++)
+            {
+                for (int x = 0; x < w; x++)
+                {
+                    int off = (y * w + x) * 4;
+                    src[off + 0] = (byte)(x + 1);
+                    src[off + 1] = (byte)(y + 1);
+                    src[off + 2] = 100;
+                    src[off + 3] = 255;
+                }
+            }
+
+            byte[] rot90 = new byte[src.Length];
+            byte[] back = new byte[src.Length];
+            PixelEncoders.RotateBgraInto(src, w, h, 90, rot90);
+            PixelEncoders.RotateBgraInto(rot90, h, w, 270, back);
+            for (int i = 0; i < src.Length; i++)
+                Assert(src[i] == back[i], "RotateBgraInto 90+270 round-trip mismatch at byte " + i);
+
+            byte[] rot180 = new byte[src.Length];
+            PixelEncoders.RotateBgraInto(src, w, h, 180, rot180);
+            PixelEncoders.RotateBgraInto(rot180, w, h, 180, back);
+            for (int i = 0; i < src.Length; i++)
+                Assert(src[i] == back[i], "RotateBgraInto 180+180 round-trip mismatch at byte " + i);
+
+            byte[] dimmed = PixelEncoders.ApplyBrightness(src, 50);
+            byte[] expected565 = PixelEncoders.ToRgb565(dimmed, w, h, bigEndian: false);
+            byte[] fast565 = new byte[w * h * 2];
+            int written = PixelEncoders.ToRgb565Into(src, w, h, bigEndian: false, fast565, 0, null, brightnessPercent: 50);
+            Assert(written == expected565.Length, "ToRgb565Into byte count mismatch");
+            for (int i = 0; i < expected565.Length; i++)
+                Assert(fast565[i] == expected565[i], "ToRgb565Into brightness mismatch at byte " + i);
+        }
+
+        private static void TestGifStateFrameSequenceAndSleepClamp()
+        {
+            byte[] gifBytes = new byte[]
+            {
+                0x47,0x49,0x46,0x38,0x39,0x61,
+                0x01,0x00,0x01,0x00,0x80,0x00,0x00,
+                0xFF,0x00,0x00, 0x00,0xFF,0x00,
+                0x21,0xF9,0x04,0x00,0x0A,0x00,0x00,0x00,
+                0x2C,0x00,0x00,0x00,0x00,0x01,0x00,0x01,0x00,0x00,
+                0x02,0x02,0x44,0x01,0x00,
+                0x21,0xF9,0x04,0x00,0x0A,0x00,0x00,0x00,
+                0x2C,0x00,0x00,0x00,0x00,0x01,0x00,0x01,0x00,0x00,
+                0x02,0x02,0x4C,0x01,0x00,
+                0x3B
+            };
+            using (GifState gif = GifState.LoadBytes(gifBytes))
+            {
+                Assert(gif.IsAnimated && gif.FrameSequence == 1, "Initial GIF FrameSequence should be 1");
+                gif.Advance(20);
+                Assert(gif.FrameSequence == 1, "FrameSequence should not increment before delay elapses");
+                gif.Advance(100);
+                Assert(gif.FrameSequence == 2, "FrameSequence should increment on frame change, got " + gif.FrameSequence);
+                ulong beforeSleep = gif.FrameSequence;
+                gif.Advance(600000);
+                Assert(gif.AcquireFrame() != null && gif.FrameSequence >= beforeSleep, "Post-sleep Advance broke GifState");
+            }
+        }
+
+        private static void TestAutoStartXmlAndMatcher()
+        {
+            string exe = @"C:\Program Files\LcdFusion\LcdFusion.exe";
+            string xml = AutoStartService.BuildTaskXml(exe, "S-1-5-21-1000");
+            Assert(xml.Contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"), "Battery start setting missing");
+            Assert(xml.Contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"), "Battery stop setting missing");
+            Assert(xml.Contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"), "ExecutionTimeLimit PT0S missing");
+            Assert(AutoStartService.IsTaskXmlMatchingExe(xml, exe), "Matching task XML should return true");
+            Assert(!AutoStartService.IsTaskXmlMatchingExe(xml, @"D:\Other\LcdFusion.exe"), "Mismatched exe path must return false");
+
+            string disabledXml = xml.Replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
+            Assert(!AutoStartService.IsTaskXmlMatchingExe(disabledXml, exe), "Disabled task XML must return false");
+        }
+
+        private static void TestWallpaperLogicalSizeAndResizeWatchdog()
+        {
+            // 1. Verify EffectiveWallpaperRenderSize scales down cleanly while CanvasSize stays constant
+            var engine = new ContentEngine();
+            try
+            {
+                int cw, ch, rw, rh;
+                engine.CanvasSize(ScreenId.BoWei, out cw, out ch);
+                Assert(cw == 480 && ch == 480, "Expected BoWei 480x480 canvas, got " + cw + "x" + ch);
+
+                engine.SetWallpaperPerformance(0, 100);
+                engine.EffectiveWallpaperRenderSize(ScreenId.BoWei, out rw, out rh);
+                Assert(rw == 480 && rh == 480, "100% scale expected 480x480, got " + rw + "x" + rh);
+
+                engine.SetWallpaperPerformance(0, 75);
+                engine.EffectiveWallpaperRenderSize(ScreenId.BoWei, out rw, out rh);
+                Assert(rw == 360 && rh == 360, "75% scale expected 360x360, got " + rw + "x" + rh);
+
+                engine.SetWallpaperPerformance(0, 60);
+                engine.EffectiveWallpaperRenderSize(ScreenId.BoWei, out rw, out rh);
+                Assert(rw == 288 && rh == 288, "60% scale expected 288x288, got " + rw + "x" + rh);
+
+                engine.SetWallpaperPerformance(0, 50);
+                engine.EffectiveWallpaperRenderSize(ScreenId.BoWei, out rw, out rh);
+                Assert(rw == 240 && rh == 240, "50% scale expected 240x240, got " + rw + "x" + rh);
+            }
+            finally
+            {
+                engine.Shutdown();
+            }
+
+            // 2. Verify WallpaperFrameSource tracks logical size separately and does NOT trigger watchdog kill on live resize >20s after launch
+            string testsDir = Path.GetDirectoryName(typeof(Program).Assembly.Location) ?? "";
+            string configDir = Path.GetFileName(testsDir); // Debug or Release
+            string repoRoot = Path.GetFullPath(Path.Combine(testsDir, "..", "..", ".."));
+            string mockExe = Path.Combine(repoRoot, "tools", "wpe-renderer-mock", "bin", configDir, "wpe-renderer.exe");
+            Assert(File.Exists(mockExe), "WpeRendererMock not found at " + mockExe);
+
+            string tmpDir = Path.Combine(Path.GetTempPath(), "LcdFusionWpeScaleTest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                File.WriteAllText(Path.Combine(tmpDir, "project.json"), "{\"title\":\"ScaleTest\",\"type\":\"web\",\"file\":\"index.html\"}");
+                using (var wpe = new WallpaperFrameSource(ScreenId.BoWei, mockExe, tmpDir, "", 480, 480, 25, null, null, FitMode.Fill, 480, 480))
+                {
+                    Assert(wpe.RenderWidth == 480 && wpe.RenderHeight == 480, "Initial render size mismatch");
+                    Assert(wpe.LogicalWidth == 480 && wpe.LogicalHeight == 480, "Initial logical size mismatch");
+
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < 4000 && wpe.AcquireFrame() == null)
+                        System.Threading.Thread.Sleep(25);
+                    Assert(wpe.LastFrameSequence > 0, "Mock renderer did not deliver initial frame");
+
+                    int initialPid = wpe.ProcessId;
+                    Assert(initialPid > 0, "Initial PID invalid");
+
+                    // Simulate child having been running for >20s (past StartupStallTimeoutMs) before user lowers render scale
+                    FieldInfo startedField = typeof(WallpaperFrameSource).GetField("_childStartedAtMs", BindingFlags.Instance | BindingFlags.NonPublic);
+                    Assert(startedField != null, "_childStartedAtMs field missing");
+                    startedField.SetValue(wpe, -60000L);
+
+                    // Downscale live to 50% (240x240 render, 480x480 logical) and immediately tick Advance()
+                    wpe.EnsureSizeAndFps(240, 240, 25, FitMode.Fill, 480, 480);
+                    wpe.Advance(16);
+
+                    Assert(wpe.RenderWidth == 240 && wpe.RenderHeight == 240, "Resized render size mismatch");
+                    Assert(wpe.LogicalWidth == 480 && wpe.LogicalHeight == 480, "Resized logical size mismatch");
+                    Assert(wpe.RestartCount == 0, "Live resize must NOT trigger startup-stall watchdog restart, got RestartCount=" + wpe.RestartCount);
+                    Assert(wpe.ProcessId == initialPid, "Live resize must keep the same renderer process PID");
+
+                    sw.Restart();
+                    Image frame = null;
+                    while (sw.ElapsedMilliseconds < 4000)
+                    {
+                        wpe.Advance(25);
+                        frame = wpe.AcquireFrame();
+                        if (frame != null && frame.Width == 240 && frame.Height == 240 && wpe.LastFrameSequence > 0)
+                            break;
+                        System.Threading.Thread.Sleep(25);
+                    }
+                    Assert(frame != null && frame.Width == 240 && frame.Height == 240,
+                        "Expected 240x240 frame after live downscale, got " + (frame == null ? "null" : frame.Width + "x" + frame.Height));
+                    Assert(wpe.RestartCount == 0 && wpe.ProcessId == initialPid,
+                        "Renderer restarted unexpectedly after live downscale");
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
+
+        // ---- Phase 4: .NET 8 platform regression tests ---------------------------------------
+
+        private static string ResolveMockRendererExe()
+        {
+            string testsDir = Path.GetDirectoryName(typeof(Program).Assembly.Location) ?? "";
+            string configDir = Path.GetFileName(testsDir); // Debug or Release
+            string repoRoot = Path.GetFullPath(Path.Combine(testsDir, "..", "..", ".."));
+            return Path.Combine(repoRoot, "tools", "wpe-renderer-mock", "bin", configDir, "wpe-renderer.exe");
+        }
+
+        private static void TestWallpaperCatalogSystemTextJson()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "lcdfusion_wpe_stj_" + Guid.NewGuid().ToString("N"));
+            string dirGood = Path.Combine(root, "good");
+            string dirOddTypes = Path.Combine(root, "odd");
+            string dirBroken = Path.Combine(root, "broken");
+            Directory.CreateDirectory(dirGood);
+            Directory.CreateDirectory(dirOddTypes);
+            Directory.CreateDirectory(dirBroken);
+            try
+            {
+                // 1. Community-style project.json: // and /* */ comments, trailing commas, mixed-case keys, junk entries.
+                string json = @"{
+  // Steam Workshop project.json with comments and trailing commas
+  ""Title"": ""Comment Trail Test"",   /* mixed-case key */
+  ""TYPE"": ""Web"",
+  ""file"": ""index.html"",
+  ""preview"": ""preview.png"",
+  ""tags"": [ ""a"", ""b"", ],
+  ""general"": {
+    ""Properties"": {
+      ""enable_fx"": { ""type"": ""bool"", ""text"": ""<b>Enable</b>  FX"", ""value"": true, ""order"": 2, },
+      ""mode"": {
+        ""type"": ""combo"", ""text"": ""Mode"", ""value"": 1, ""order"": 1,
+        ""options"": [ { ""label"": ""Low"", ""value"": 0 }, { ""label"": ""High"", ""value"": 1 }, ""junk"", ],
+      },
+      ""speed"": { ""type"": ""slider"", ""text"": ""Speed"", ""min"": ""0"", ""max"": 10, ""value"": 2.5, ""order"": 3 },
+      ""bad_entry"": ""not-an-object"",
+      ""unsupported"": { ""type"": ""scenetexture"", ""text"": ""skip me"" },
+    },
+  },
+}";
+                File.WriteAllText(Path.Combine(dirGood, "project.json"), json, Encoding.UTF8);
+                File.WriteAllBytes(Path.Combine(dirGood, "preview.png"), new byte[] { 0x89, 0x50, 0x4E, 0x47 });
+
+                WallpaperEntry entry = WallpaperCatalog.TryLoadWallpaperDir(dirGood);
+                Assert(entry != null, "TryLoadWallpaperDir returned null for commented/trailing-comma project.json");
+                Assert(entry.Title == "Comment Trail Test", "Case-insensitive title lookup failed, got '" + entry.Title + "'");
+                Assert(entry.Type == "web", "Type should be lower-cased 'web', got '" + entry.Type + "'");
+                Assert(entry.File == "index.html", "File mismatch: '" + entry.File + "'");
+                Assert(string.Equals(entry.PreviewPath, Path.GetFullPath(Path.Combine(dirGood, "preview.png")), StringComparison.OrdinalIgnoreCase),
+                    "PreviewPath mismatch: '" + entry.PreviewPath + "'");
+
+                Assert(entry.Properties.Count == 3, "Expected 3 supported properties (junk/unsupported skipped), got " + entry.Properties.Count);
+                Assert(entry.Properties[0].Key == "mode" && entry.Properties[1].Key == "enable_fx" && entry.Properties[2].Key == "speed",
+                    "Properties not sorted by 'order'");
+
+                WallpaperPropertyDef mode = entry.Properties[0];
+                Assert(mode.Type == "combo" && mode.DefaultValue == "1", "Combo default should be '1', got '" + mode.DefaultValue + "'");
+                Assert(mode.Options.Count == 2 && mode.Options[0].Label == "Low" && mode.Options[0].Value == "0" && mode.Options[1].Value == "1",
+                    "Combo options mismatch (non-object array items must be skipped)");
+
+                WallpaperPropertyDef fx = entry.Properties[1];
+                Assert(fx.Type == "bool" && fx.DefaultValue == "true", "Bool default should be 'true', got '" + fx.DefaultValue + "'");
+                Assert(fx.Label == "Enable FX", "HTML-stripped label mismatch: '" + fx.Label + "'");
+
+                WallpaperPropertyDef speed = entry.Properties[2];
+                Assert(speed.Type == "slider" && speed.Min == 0.0 && speed.Max == 10.0, "Slider bounds mismatch (string 'min' must parse)");
+                Assert(speed.DefaultValue == "2.5" && speed.Fraction && speed.Precision == 2,
+                    "Fractional slider default/precision mismatch: value=" + speed.DefaultValue + " frac=" + speed.Fraction + " prec=" + speed.Precision);
+
+                // 2. Unexpected value kinds (numeric title, array 'general') must never throw.
+                File.WriteAllText(Path.Combine(dirOddTypes, "project.json"),
+                    "{ \"title\": 42, \"type\": null, \"general\": [ 1, 2, ], }", Encoding.UTF8);
+                WallpaperEntry odd = WallpaperCatalog.TryLoadWallpaperDir(dirOddTypes);
+                Assert(odd != null && odd.Title == "42", "Numeric title should stringify to '42', got '" + (odd == null ? "null" : odd.Title) + "'");
+                Assert(odd.Type == "scene" && odd.Properties.Count == 0, "Null type / array general should fall back safely");
+
+                // 3. Completely invalid JSON falls back to directory name instead of throwing.
+                File.WriteAllText(Path.Combine(dirBroken, "project.json"), "{ this is not json", Encoding.UTF8);
+                WallpaperEntry broken = WallpaperCatalog.TryLoadWallpaperDir(dirBroken);
+                Assert(broken != null && broken.Title == "broken" && broken.Type == "scene",
+                    "Invalid project.json should fall back to directory defaults");
+            }
+            finally
+            {
+                try { Directory.Delete(root, true); } catch { }
+            }
+        }
+
+        // Minimal NativeObjectSecurity wrapper to read a kernel object's DACL from a SafeHandle in tests.
+        private sealed class KernelObjectSecurityReader : System.Security.AccessControl.NativeObjectSecurity
+        {
+            public KernelObjectSecurityReader(System.Runtime.InteropServices.SafeHandle handle)
+                : base(false, System.Security.AccessControl.ResourceType.KernelObject, handle, System.Security.AccessControl.AccessControlSections.Access)
+            {
+            }
+
+            public override Type AccessRightType { get { return typeof(int); } }
+            public override Type AccessRuleType { get { return typeof(System.Security.AccessControl.AccessRule); } }
+            public override Type AuditRuleType { get { return typeof(System.Security.AccessControl.AuditRule); } }
+
+            public override System.Security.AccessControl.AccessRule AccessRuleFactory(
+                System.Security.Principal.IdentityReference identityReference, int accessMask, bool isInherited,
+                System.Security.AccessControl.InheritanceFlags inheritanceFlags, System.Security.AccessControl.PropagationFlags propagationFlags,
+                System.Security.AccessControl.AccessControlType type)
+            {
+                throw new NotSupportedException();
+            }
+
+            public override System.Security.AccessControl.AuditRule AuditRuleFactory(
+                System.Security.Principal.IdentityReference identityReference, int accessMask, bool isInherited,
+                System.Security.AccessControl.InheritanceFlags inheritanceFlags, System.Security.AccessControl.PropagationFlags propagationFlags,
+                System.Security.AccessControl.AuditFlags flags)
+            {
+                throw new NotSupportedException();
+            }
+        }
+
+        private static void TestWallpaperIpcSddlAndMockEndToEnd()
+        {
+            // 1. Exact single atomic SDDL string (DACL + Medium mandatory label).
+            const string sid = "S-1-5-21-1111-2222-3333-1001";
+            Assert(RendererSecurity.BuildSharedMemorySddl(sid, true) ==
+                   "D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;GRGW;;;" + sid + ")S:(ML;;NW;;;ME)",
+                "Shared memory SDDL mismatch: " + RendererSecurity.BuildSharedMemorySddl(sid, true));
+            Assert(RendererSecurity.BuildSharedMemorySddl(sid, false) == "D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;GRGW;;;" + sid + ")",
+                "SDDL without label mismatch");
+            Assert(RendererSecurity.BuildSharedMemorySddl(null, false) == "D:(A;;GA;;;BA)(A;;GA;;;SY)",
+                "SDDL without user SID mismatch");
+
+            // 2. CreateSecuredSharedMemory: real section, read/write round-trip, DACL scoped to BA/SY/current user, no duplicates.
+            var userSid = System.Security.Principal.WindowsIdentity.GetCurrent().User;
+            string name = @"Local\LcdFusion_Test_Sddl_" + Guid.NewGuid().ToString("N");
+            using (System.IO.MemoryMappedFiles.MemoryMappedFile mmf = RendererSecurity.CreateSecuredSharedMemory(name, 4096))
+            {
+                Assert(mmf != null && !mmf.SafeMemoryMappedFileHandle.IsInvalid, "CreateSecuredSharedMemory returned invalid mapping");
+                using (var view = mmf.CreateViewAccessor(0, 4096, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite))
+                {
+                    view.Write(0, WallpaperIpcProtocol.Magic);
+                    view.Write(4088, 0x1122334455667788UL);
+                }
+
+                using (var reopened = System.IO.MemoryMappedFiles.MemoryMappedFile.OpenExisting(name,
+                    System.IO.MemoryMappedFiles.MemoryMappedFileRights.ReadWrite | System.IO.MemoryMappedFiles.MemoryMappedFileRights.ReadPermissions,
+                    HandleInheritability.None))
+                {
+                    using (var view2 = reopened.CreateViewAccessor(0, 4096, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read))
+                    {
+                        Assert(view2.ReadUInt32(0) == WallpaperIpcProtocol.Magic && view2.ReadUInt64(4088) == 0x1122334455667788UL,
+                            "Shared memory contents not visible through re-opened mapping");
+                    }
+
+                    var sec = new KernelObjectSecurityReader(reopened.SafeMemoryMappedFileHandle);
+                    var raw = new System.Security.AccessControl.RawSecurityDescriptor(
+                        sec.GetSecurityDescriptorBinaryForm(), 0);
+                    Assert(raw.DiscretionaryAcl != null, "Section must have an explicit DACL");
+
+                    var ba = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null);
+                    var sy = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null);
+                    int baMask = -1, syMask = -1, userMask = -1, explicitAceCount = 0;
+                    foreach (System.Security.AccessControl.GenericAce ace in raw.DiscretionaryAcl)
+                    {
+                        var common = ace as System.Security.AccessControl.CommonAce;
+                        if (common == null || common.IsInherited) continue;
+                        Assert(common.AceQualifier == System.Security.AccessControl.AceQualifier.AccessAllowed,
+                            "Unexpected non-allow explicit ACE in section DACL");
+                        explicitAceCount++;
+                        if (common.SecurityIdentifier == ba) baMask = common.AccessMask;
+                        else if (common.SecurityIdentifier == sy) syMask = common.AccessMask;
+                        else if (userSid != null && common.SecurityIdentifier == userSid) userMask = common.AccessMask;
+                    }
+                    Assert(explicitAceCount == 3, "Expected exactly 3 explicit ACEs (BA, SY, user), got " + explicitAceCount + ": " +
+                        sec.GetSecurityDescriptorSddlForm(System.Security.AccessControl.AccessControlSections.Access));
+                    Assert(baMask != -1 && syMask != -1 && userMask != -1, "Explicit DACL missing BA/SY/current-user ACE");
+                    const int WriteDacOwnerMask = 0x000C0000;
+                    const int GenericAllMask = 0x10000000;
+                    Assert((userMask & (WriteDacOwnerMask | GenericAllMask)) == 0,
+                        "Current user explicit ACE must be read/write only (no WRITE_DAC/WRITE_OWNER/GENERIC_ALL), got 0x" + userMask.ToString("X"));
+                    Assert(baMask != userMask && syMask == baMask, "Administrators/SYSTEM must have full access distinct from user ACE");
+                }
+
+                bool dupThrew = false;
+                try
+                {
+                    using (RendererSecurity.CreateSecuredSharedMemory(name, 4096)) { }
+                }
+                catch (IOException) { dupThrew = true; }
+                Assert(dupThrew, "CreateSecuredSharedMemory must refuse to reuse an existing section (ERROR_ALREADY_EXISTS)");
+            }
+
+            // 3. End-to-end IPC v1 through the .NET 8 WpeRendererMock (System.Text.Json on both sides).
+            string mockExe = ResolveMockRendererExe();
+            Assert(File.Exists(mockExe), "WpeRendererMock not found at " + mockExe);
+
+            string tmpDir = Path.Combine(Path.GetTempPath(), "LcdFusionWpeStjE2E_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                File.WriteAllText(Path.Combine(tmpDir, "project.json"),
+                    "{\n  // comment\n  \"title\": \"E2E\",\n  \"type\": \"web\",\n  \"file\": \"index.html\",\n}\n", Encoding.UTF8);
+
+                var initialProps = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
+                {
+                    { "speed", 1.5 }, { "count", 3 }, { "enabled", true }, { "label", "quote\"and\\slash" }
+                };
+                var gpuSel = new Dictionary<string, object> { { "key", "pci:10DE:2704:0" }, { "luidLow", 12345 } };
+
+                using (var wpe = new WallpaperFrameSource("StjE2E", mockExe, tmpDir, "", 256, 256, 30, initialProps, gpuSel, FitMode.Fill, 256, 256))
+                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    Image frame = null;
+                    while (sw.ElapsedMilliseconds < 5000 && (frame == null || string.IsNullOrEmpty(wpe.BackendName)))
+                    {
+                        wpe.Advance(16);
+                        frame = wpe.AcquireFrame();
+                        System.Threading.Thread.Sleep(20);
+                    }
+                    Assert(frame != null && frame.Width == 256 && frame.Height == 256, "Mock renderer did not deliver a 256x256 SHM frame");
+                    Assert(wpe.BackendName == "mock-x64", "Inbound 'ready' event not parsed (backend='" + wpe.BackendName + "')");
+                    Assert(string.IsNullOrEmpty(wpe.StatusErrorCode), "Unexpected renderer error after load: " + wpe.StatusErrorCode + " " + wpe.StatusError);
+
+                    int pid = wpe.ProcessId;
+                    Assert(pid > 0, "Renderer PID invalid");
+
+                    // Outbound commands with typed object payloads must serialize to valid JSON (else mock emits BAD_JSON).
+                    wpe.SetProperties(new Dictionary<string, object> { { "speed", 2.25 }, { "enabled", false }, { "name", "\u00e9\u4e2d" } });
+                    wpe.SetSensors(new Dictionary<string, object>
+                    {
+                        { "cpu", new Dictionary<string, object> { { "temp", 55.5 }, { "load", 12 } } },
+                        { "gpu", new Dictionary<string, object> { { "temp", 61.0 } } }
+                    });
+                    wpe.SetPaused(true);
+                    System.Threading.Thread.Sleep(200);
+                    wpe.SetPaused(false);
+
+                    ulong seqAfterResume = wpe.LastFrameSequence;
+                    sw.Restart();
+                    while (sw.ElapsedMilliseconds < 3000 && wpe.LastFrameSequence <= seqAfterResume)
+                    {
+                        wpe.Advance(16);
+                        wpe.AcquireFrame();
+                        System.Threading.Thread.Sleep(20);
+                    }
+                    Assert(wpe.LastFrameSequence > seqAfterResume, "Renderer did not resume producing frames after pause=false");
+                    Assert(string.IsNullOrEmpty(wpe.StatusErrorCode),
+                        "Renderer reported error after props/sensors/pause commands: " + wpe.StatusErrorCode + " " + wpe.StatusError);
+                    Assert(wpe.RestartCount == 0 && wpe.ProcessId == pid, "Renderer restarted during end-to-end IPC exchange");
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
+
+        private static void TestAutoStartExePathNotDll()
+        {
+            string exe = AutoStartService.ExePath();
+            Assert(!string.IsNullOrEmpty(exe), "AutoStartService.ExePath() returned empty path");
+            Assert(exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase),
+                "AutoStartService.ExePath() must point to an .exe on .NET 8, got: " + exe);
+            Assert(!exe.EndsWith(".dll", StringComparison.OrdinalIgnoreCase), "AutoStartService.ExePath() returned a .dll: " + exe);
+            Assert(Path.IsPathRooted(exe) && File.Exists(exe), "AutoStartService.ExePath() must be an existing absolute path: " + exe);
+
+            string processPath = Environment.ProcessPath;
+            if (!string.IsNullOrEmpty(processPath))
+            {
+                Assert(string.Equals(Path.GetFullPath(processPath), exe, StringComparison.OrdinalIgnoreCase),
+                    "ExePath() should match Environment.ProcessPath (" + processPath + "), got " + exe);
+            }
+
+            string asmLocation = typeof(AutoStartService).Assembly.Location;
+            Assert(!string.Equals(asmLocation, exe, StringComparison.OrdinalIgnoreCase),
+                "ExePath() must not use Assembly.Location (" + asmLocation + ")");
+
+            string xml = AutoStartService.BuildTaskXml(exe, "S-1-5-21-1000");
+            Assert(AutoStartService.IsTaskXmlMatchingExe(xml, exe), "Task XML built from ExePath() should match ExePath()");
+            Assert(xml.Contains(".exe\"</Command>"), "Task XML <Command> must reference an .exe");
+        }
+
+        private sealed class FakeRefreshableDriver : ILcdDriver, IRefreshableDriver
+        {
+            private readonly DriverCapabilities _caps;
+            private int _brightness = 100;
+
+            public FakeRefreshableDriver(int refreshIntervalMs, bool softwareBrightness)
+            {
+                RefreshIntervalMs = refreshIntervalMs;
+                _caps = new DriverCapabilities
+                {
+                    SupportsSoftwareBrightness = softwareBrightness,
+                    SupportsHardwareBrightness = false,
+                    DefaultFps = 30,
+                    StreamIntervalMs = 33
+                };
+            }
+
+            public int PushCount;
+            public int RefreshCount;
+            public int LastRefreshBrightness = -1;
+            public volatile bool FailRefresh;
+
+            public string ScreenKey { get { return "fake:refresh"; } }
+            public string ProtocolId { get { return "fake-refresh"; } }
+            public string DisplayName { get { return "FakeRefresh"; } }
+            public string SerialNumber { get { return "FR001"; } }
+            public int NativeWidth { get { return 8; } }
+            public int NativeHeight { get { return 8; } }
+            public DriverCapabilities Capabilities { get { return _caps; } }
+            public bool IsConnected { get; private set; }
+            public int Brightness { get { return System.Threading.Volatile.Read(ref _brightness); } }
+            public int RefreshIntervalMs { get; private set; }
+
+            public void SetBrightness(int percent) { System.Threading.Volatile.Write(ref _brightness, percent); }
+
+            public DirectSendResult PushBgra(byte[] bgra, int width, int height, Rectangle? dirtyRect = null)
+            {
+                IsConnected = true;
+                System.Threading.Interlocked.Increment(ref PushCount);
+                return new DirectSendResult(true, "ok");
+            }
+
+            public DirectSendResult PushBitmap(Bitmap bmp)
+            {
+                IsConnected = true;
+                System.Threading.Interlocked.Increment(ref PushCount);
+                return new DirectSendResult(true, "ok");
+            }
+
+            public DirectSendResult RefreshCurrentFrame()
+            {
+                System.Threading.Interlocked.Increment(ref RefreshCount);
+                System.Threading.Volatile.Write(ref LastRefreshBrightness, Brightness);
+                return FailRefresh ? new DirectSendResult(false, "refresh failed") : new DirectSendResult(true, "refreshed");
+            }
+
+            public void ScreenOff() { }
+            public void Stop() { IsConnected = false; }
+            public void Dispose() { IsConnected = false; }
+        }
+
+        private static bool WaitUntil(Func<bool> cond, int timeoutMs)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                if (cond()) return true;
+                System.Threading.Thread.Sleep(5);
+            }
+            return cond();
+        }
+
+        private static void TestAsyncDriverHostRefreshAndBrightnessWake()
+        {
+            byte[] frame = new byte[8 * 8 * 4];
+
+            // 1. Periodic RefreshCurrentFrame() only after the first successful frame, stops after Stop().
+            var fast = new FakeRefreshableDriver(40, softwareBrightness: false);
+            using (var host = new AsyncDriverHost(fast))
+            {
+                IRefreshableDriver cap;
+                Assert(host.TryGetCapability(out cap) && object.ReferenceEquals(cap, fast), "TryGetCapability<IRefreshableDriver> failed");
+                Assert(object.ReferenceEquals(((ILcdDriver)host).AsCapability<IRefreshableDriver>(), fast), "AsCapability<IRefreshableDriver> failed");
+
+                System.Threading.Thread.Sleep(150);
+                Assert(fast.RefreshCount == 0, "No refresh may happen before the first frame is pushed");
+
+                Assert(host.PushBgra(frame, 8, 8).Success, "PushBgra failed");
+                Assert(WaitUntil(() => fast.PushCount == 1, 1000), "First frame was not pushed to inner driver");
+                Assert(WaitUntil(() => fast.RefreshCount >= 3, 1500),
+                    "Expected periodic RefreshCurrentFrame() at ~40ms after first frame, got " + fast.RefreshCount);
+                Assert(fast.PushCount == 1, "Refresh must not re-push pixels (PushCount=" + fast.PushCount + ")");
+
+                // 1b. Failure backoff: failing refreshes are throttled (500ms first backoff) instead of spinning every 40ms.
+                fast.FailRefresh = true;
+                int beforeFail = fast.RefreshCount;
+                Assert(WaitUntil(() => fast.RefreshCount > beforeFail, 500), "Refresh did not run while failing");
+                int atFirstFail = fast.RefreshCount;
+                System.Threading.Thread.Sleep(350);
+                Assert(fast.RefreshCount - atFirstFail <= 1,
+                    "Failing refreshes must back off, got " + (fast.RefreshCount - atFirstFail) + " extra refreshes in 350ms");
+                fast.FailRefresh = false;
+                int beforeRecover = fast.RefreshCount;
+                Assert(WaitUntil(() => fast.RefreshCount >= beforeRecover + 3, 2500), "Refresh did not recover after failures cleared");
+
+                host.Stop();
+                int afterStop = fast.RefreshCount;
+                System.Threading.Thread.Sleep(200);
+                Assert(fast.RefreshCount == afterStop, "RefreshCurrentFrame() must stop after Stop()");
+            }
+
+            // 2. SetBrightness wakes worker and refreshes immediately when SupportsSoftwareBrightness (static frame re-encode).
+            var sw = new FakeRefreshableDriver(5000, softwareBrightness: true);
+            using (var host = new AsyncDriverHost(sw))
+            {
+                Assert(host.PushBgra(frame, 8, 8).Success, "PushBgra failed");
+                Assert(WaitUntil(() => sw.PushCount == 1, 1000), "First frame was not pushed");
+                System.Threading.Thread.Sleep(80);
+                Assert(sw.RefreshCount == 0, "Periodic refresh should not fire within a 5000ms interval");
+
+                var t = System.Diagnostics.Stopwatch.StartNew();
+                host.SetBrightness(40);
+                Assert(host.Brightness == 40, "Host should report pending brightness immediately");
+                Assert(WaitUntil(() => sw.RefreshCount >= 1, 1000), "SetBrightness did not trigger immediate refresh for software-brightness driver");
+                t.Stop();
+                Assert(t.ElapsedMilliseconds < 500, "Brightness wake refresh took too long: " + t.ElapsedMilliseconds + "ms");
+                Assert(sw.Brightness == 40 && sw.LastRefreshBrightness == 40,
+                    "Brightness must be applied BEFORE the refresh re-encode (inner=" + sw.Brightness + ", seenByRefresh=" + sw.LastRefreshBrightness + ")");
+
+                host.SetBrightness(70);
+                Assert(WaitUntil(() => sw.RefreshCount >= 2 && sw.LastRefreshBrightness == 70, 1000), "Second brightness change did not refresh with 70%");
+                Assert(sw.PushCount == 1, "Brightness wake must not re-push pixels");
+            }
+
+            // 3. Hardware-only brightness drivers apply brightness without forcing a refresh.
+            var hw = new FakeRefreshableDriver(5000, softwareBrightness: false);
+            using (var host = new AsyncDriverHost(hw))
+            {
+                Assert(host.PushBgra(frame, 8, 8).Success, "PushBgra failed");
+                Assert(WaitUntil(() => hw.PushCount == 1, 1000), "First frame was not pushed");
+                host.SetBrightness(25);
+                Assert(WaitUntil(() => hw.Brightness == 25, 1000), "Brightness not forwarded to inner driver");
+                System.Threading.Thread.Sleep(150);
+                Assert(hw.RefreshCount == 0, "Non-software-brightness driver must not refresh on SetBrightness, got " + hw.RefreshCount);
+            }
+        }
+
+        // ---- Phase 3B: Unified USB driver protocol regression tests --------------------------
+
+        private static void TestUsbValkyrieMs9132FrameEncodingAndPanelConfig()
+        {
+            // 1. UYVY header/footer and color encoding (320x240 and 360x960)
+            byte[] bgra320 = new byte[320 * 240 * 4];
+            // Pixel pair 0: pure white (B=255, G=255, R=255), pixel pair 1: pure black (0, 0, 0)
+            for (int i = 0; i < 8; i++) bgra320[i] = 255;
+            byte[] uyvy320 = UsbValkyrieMs9132Driver.BuildUyvyFrame(bgra320, 320, 240);
+            Assert(uyvy320.Length == 8 + 320 * 240 * 2 + 8, "320x240 UYVY length mismatch");
+            Assert(uyvy320[0] == 0xFF && uyvy320[5] == 0x14 && uyvy320[6] == 0x00 && uyvy320[7] == 0xF0,
+                "320x240 UYVY header mismatch");
+            Assert(uyvy320[8] == 128 && uyvy320[9] == 235 && uyvy320[10] == 128 && uyvy320[11] == 235,
+                "Pure white UYVY pixel pair mismatch");
+            Assert(uyvy320[12] == 128 && uyvy320[13] == 16 && uyvy320[14] == 128 && uyvy320[15] == 16,
+                "Pure black UYVY pixel pair mismatch");
+            Assert(uyvy320[uyvy320.Length - 8] == 0xFF && uyvy320[uyvy320.Length - 7] == 0xC0,
+                "UYVY footer mismatch");
+
+            // Buffer reuse overload must reuse matching buffer without reallocating
+            byte[] reused = UsbValkyrieMs9132Driver.BuildUyvyFrame(bgra320, 320, 240, uyvy320);
+            Assert(object.ReferenceEquals(reused, uyvy320), "BuildUyvyFrame should reuse pre-allocated buffer");
+
+            byte[] bgra360 = new byte[360 * 960 * 4];
+            byte[] uyvy360 = UsbValkyrieMs9132Driver.BuildUyvyFrame(bgra360, 360, 960);
+            Assert(uyvy360.Length == 8 + 360 * 960 * 2 + 8, "360x960 UYVY length mismatch");
+            Assert(uyvy360[0] == 0xFF && uyvy360[5] == 0x16 && uyvy360[6] == 0x83 && uyvy360[7] == 0xC0,
+                "360x960 UYVY header mismatch");
+
+            // 2. BGR888 encoding: DS339 clamp0xFF=true vs VMAX clamp0xFF=false
+            byte[] bgra376 = new byte[376 * 2 * 4];
+            bgra376[0] = 0xFF; bgra376[1] = 0x7F; bgra376[2] = 0xFF; bgra376[3] = 0xFF;
+            byte[] bgrClamped = UsbValkyrieMs9132Driver.BuildBgr888Frame(bgra376, 376, 2);
+            Assert(bgrClamped.Length == 8 + 376 * 2 * 3 + 8, "BGR888 length mismatch");
+            Assert(bgrClamped[0] == 0xFF && (bgrClamped[6] & 0x80) == 0x80, "BGR888 header flag missing");
+            Assert(bgrClamped[8] == 0xFE && bgrClamped[9] == 0x7F && bgrClamped[10] == 0xFE, "Default BuildBgr888Frame must clamp 0xFF -> 0xFE");
+            Assert(bgrClamped[bgrClamped.Length - 8] == 0xFF && bgrClamped[bgrClamped.Length - 7] == 0xC0, "BGR888 footer mismatch");
+
+            byte[] bgrRaw = UsbValkyrieMs9132Driver.BuildBgr888Frame(bgra376, 376, 2, clamp0xFF: false);
+            Assert(bgrRaw[8] == 0xFF && bgrRaw[9] == 0x7F && bgrRaw[10] == 0xFF, "Unclamped BGR888 must preserve 0xFF");
+
+            // 3. ConfigurePanel updates geometry, refresh cadence, and fires PanelChanged only on actual change
+            using (var drv = new UsbValkyrieMs9132Driver())
+            {
+                int panelEvents = 0;
+                drv.PanelChanged += () => { panelEvents++; };
+
+                Assert(drv.IsAutoMode && drv.NativeWidth == 320 && drv.NativeHeight == 240 && drv.RefreshIntervalMs == 33,
+                    "Default Valkyrie driver panel state mismatch (expected ProductCatalog.DefaultValkyriePanel 320x240)");
+                Assert(drv.Capabilities.SupportsPanelSelection && !drv.Capabilities.SupportsAnyBrightness,
+                    "Valkyrie capabilities mismatch");
+
+                drv.ConfigurePanel("360x960");
+                Assert(panelEvents == 1 && !drv.IsAutoMode && drv.NativeWidth == 360 && drv.NativeHeight == 960 && drv.RefreshIntervalMs == 40,
+                    "ConfigurePanel('360x960') did not update dimensions/refresh/event");
+                Assert(drv.CurrentPanelKey == "360x960", "CurrentPanelKey mismatch: " + drv.CurrentPanelKey);
+
+                // Repeat identical mode -> no spurious PanelChanged
+                drv.ConfigurePanel("360x960");
+                Assert(panelEvents == 1, "Redundant ConfigurePanel fired spurious PanelChanged");
+
+                drv.ConfigurePanel("376x960-bgr");
+                Assert(panelEvents == 2 && drv.NativeWidth == 376 && drv.NativeHeight == 960 && drv.CurrentPanelKey == "376x960-bgr" && drv.RefreshIntervalMs == 40,
+                    "ConfigurePanel('376x960-bgr') mismatch");
+
+                drv.ConfigurePanel("auto", fallbackKey: "320x240");
+                Assert(panelEvents == 3 && drv.IsAutoMode && drv.NativeWidth == 320 && drv.NativeHeight == 240 && drv.RefreshIntervalMs == 33,
+                    "ConfigurePanel('auto', '320x240') mismatch");
+            }
+        }
+
+        private static void TestUsbBoWeiWinUsbBayerAndBrightness()
+        {
+            // 1. Primary BGR565 LE channel mapping at 100% brightness
+            byte[] primaries = new byte[4 * 4]; // 4x1: Red, Green, Blue, White
+            primaries[0] = 0;   primaries[1] = 0;   primaries[2] = 255; primaries[3] = 255; // Red
+            primaries[4] = 0;   primaries[5] = 255; primaries[6] = 0;   primaries[7] = 255; // Green
+            primaries[8] = 255; primaries[9] = 0;   primaries[10] = 0;  primaries[11] = 255; // Blue
+            primaries[12] = 255; primaries[13] = 255; primaries[14] = 255; primaries[15] = 255; // White
+
+            byte[] enc100 = UsbBoWeiWinUsbDriver.EncodeBgr565Frame(primaries, 4, 1, 100);
+            Assert(enc100.Length == 8, "BoWei BGR565 length mismatch");
+            ushort pxR = (ushort)(enc100[0] | (enc100[1] << 8));
+            ushort pxG = (ushort)(enc100[2] | (enc100[3] << 8));
+            ushort pxB = (ushort)(enc100[4] | (enc100[5] << 8));
+            ushort pxW = (ushort)(enc100[6] | (enc100[7] << 8));
+            Assert(pxR == 0x001F, "BoWei BGR565 LE red mismatch: 0x" + pxR.ToString("X4"));
+            Assert(pxG == 0x07E0, "BoWei BGR565 LE green mismatch: 0x" + pxG.ToString("X4"));
+            Assert(pxB == 0xF800, "BoWei BGR565 LE blue mismatch: 0x" + pxB.ToString("X4"));
+            Assert(pxW == 0xFFFF, "BoWei BGR565 LE white mismatch: 0x" + pxW.ToString("X4"));
+
+            // 2. Low-brightness (5%) neutral gray patch must have zero green tint (r5 == b5 and g6 == (r5<<1)|(r5>>4))
+            const int w = 16, h = 16;
+            byte[] gray = new byte[w * h * 4];
+            for (int i = 0; i < gray.Length; i += 4)
+            {
+                gray[i] = 128; gray[i + 1] = 128; gray[i + 2] = 128; gray[i + 3] = 255;
+            }
+
+            byte[] enc0 = UsbBoWeiWinUsbDriver.EncodeBgr565Frame(gray, w, h, 0);
+            byte[] enc5 = UsbBoWeiWinUsbDriver.EncodeBgr565Frame(gray, w, h, 5);
+            byte[] enc50 = UsbBoWeiWinUsbDriver.EncodeBgr565Frame(gray, w, h, 50);
+            byte[] encFull = UsbBoWeiWinUsbDriver.EncodeBgr565Frame(gray, w, h, 100);
+
+            long sum0 = 0, sum5 = 0, sum50 = 0, sumFull = 0;
+            for (int p = 0; p < w * h; p++)
+            {
+                ushort v0 = (ushort)(enc0[p * 2] | (enc0[p * 2 + 1] << 8));
+                ushort v5 = (ushort)(enc5[p * 2] | (enc5[p * 2 + 1] << 8));
+                ushort v50 = (ushort)(enc50[p * 2] | (enc50[p * 2 + 1] << 8));
+                ushort v100 = (ushort)(encFull[p * 2] | (encFull[p * 2 + 1] << 8));
+
+                Assert(v0 == 0, "0% brightness must encode all pixels to black");
+
+                int r5 = v5 & 0x1F;
+                int g6 = (v5 >> 5) & 0x3F;
+                int b5 = (v5 >> 11) & 0x1F;
+                int expectedG6 = (r5 << 1) | (r5 >> 4);
+                Assert(r5 == b5 && g6 == expectedG6,
+                    string.Format("5% gray pixel {0} has color cast (r5={1}, g6={2}, b5={3}, expectedG6={4})", p, r5, g6, b5, expectedG6));
+
+                sum0 += v0 & 0x1F;
+                sum5 += r5;
+                sum50 += v50 & 0x1F;
+                sumFull += v100 & 0x1F;
+            }
+            Assert(sum0 == 0 && sum5 > 0 && sum50 > sum5 && sumFull > sum50,
+                string.Format("BoWei brightness LUT non-monotonic or dark at 5%: 0%={0}, 5%={1}, 50%={2}, 100%={3}", sum0, sum5, sum50, sumFull));
+
+            // 3. Driver instance capabilities and brightness clamping
+            using (var drv = new UsbBoWeiWinUsbDriver())
+            {
+                Assert(drv.Capabilities.SupportsSoftwareBrightness && !drv.Capabilities.SupportsHardwareBrightness,
+                    "BoWei capabilities mismatch");
+                Assert(drv.RefreshIntervalMs == 33 && drv.NativeWidth == 480 && drv.NativeHeight == 480,
+                    "BoWei defaults mismatch");
+                drv.SetBrightness(45);
+                Assert(drv.Brightness == 45, "SetBrightness(45) failed");
+                drv.SetBrightness(-10);
+                Assert(drv.Brightness == 0, "SetBrightness(-10) did not clamp to 0");
+                drv.SetBrightness(200);
+                Assert(drv.Brightness == 100, "SetBrightness(200) did not clamp to 100");
+            }
+        }
+
+        private static void TestUsbThermalrightTrofeoPacketizeAndVariant()
+        {
+            // 1. Packetize 1200B JPEG -> 3 data packets (496 + 496 + 208), padded to 4 packets = 2048B
+            byte[] jpeg = new byte[1200];
+            for (int i = 0; i < jpeg.Length; i++) jpeg[i] = (byte)((i * 37 + 11) & 0xFF);
+
+            byte[] wire = UsbThermalrightTrofeoDriver.Packetize(jpeg);
+            Assert(wire.Length == 4 * 512, "Expected 4-packet-aligned 2048B wire buffer, got " + wire.Length);
+
+            int[] expectedLens = { 496, 496, 208 };
+            for (int pkt = 0; pkt < 3; pkt++)
+            {
+                int off = pkt * 512;
+                Assert(wire[off] == 0x01 && wire[off + 1] == 0xFF, "Packet " + pkt + " magic mismatch");
+                int totalLen = wire[off + 2] | (wire[off + 3] << 8) | (wire[off + 4] << 16) | (wire[off + 5] << 24);
+                int chunkLen = wire[off + 6] | (wire[off + 7] << 8);
+                int pktCount = wire[off + 9] | (wire[off + 10] << 8);
+                int pktIdx = wire[off + 11] | (wire[off + 12] << 8);
+                Assert(totalLen == 1200 && chunkLen == expectedLens[pkt] && wire[off + 8] == 0x01 && pktCount == 3 && pktIdx == pkt,
+                    string.Format("Packet {0} header mismatch (total={1}, len={2}, count={3}, idx={4})", pkt, totalLen, chunkLen, pktCount, pktIdx));
+                for (int b = 0; b < chunkLen; b++)
+                    Assert(wire[off + 16 + b] == jpeg[pkt * 496 + b], "Packet " + pkt + " payload mismatch at byte " + b);
+            }
+            for (int b = 3 * 512; b < 4 * 512; b++)
+                Assert(wire[b] == 0, "4th padding packet must be zero-filled");
+
+            // Exact 4*496 boundary -> 5 packets -> padded to 8 packets (4096B)
+            byte[] exactBoundary = UsbThermalrightTrofeoDriver.Packetize(new byte[4 * 496]);
+            Assert(exactBoundary.Length == 8 * 512, "Exact 4*496 boundary should pad to 8 packets (4096B), got " + exactBoundary.Length);
+
+            // 2. Variant dimension mapping
+            int vw, vh;
+            Assert(UsbThermalrightTrofeoDriver.TryGetTrofeoVariantDimensions(4, out vw, out vh) && vw == 480 && vh == 1280,
+                "Variant 4 should map to 480x1280");
+            Assert(UsbThermalrightTrofeoDriver.TryGetTrofeoVariantDimensions(5, out vw, out vh) && vw == 440 && vh == 1920,
+                "Variant 5 should map to 440x1920");
+            Assert(!UsbThermalrightTrofeoDriver.TryGetTrofeoVariantDimensions(1, out vw, out vh) && vw == 1920 && vh == 462,
+                "Default variant should fall back to 1920x462");
+
+            // 3. Handshake ACK variant detection updates NativeWidth/NativeHeight and fires PanelChanged
+            using (var drv = new UsbThermalrightTrofeoDriver())
+            {
+                int panelEvents = 0;
+                drv.PanelChanged += () => { panelEvents++; };
+
+                Assert(drv.NativeWidth == 1920 && drv.NativeHeight == 462 && drv.RefreshIntervalMs == 150 &&
+                       drv.Capabilities.PreferredInput == FrameInputFormat.GdiBitmap,
+                    "Default Thermalright Trofeo driver state mismatch");
+
+                byte[] reply4 = new byte[16];
+                reply4[0] = 0x03; reply4[1] = 0xFF; reply4[8] = 4;
+                Assert(drv.ApplyHandshakeReplyForTest(reply4), "Variant 4 reply should report panel change");
+                Assert(panelEvents == 1 && drv.NativeWidth == 480 && drv.NativeHeight == 1280,
+                    "Variant 4 did not update dimensions or fire PanelChanged");
+
+                // Repeating variant 4 must not re-fire PanelChanged
+                Assert(!drv.ApplyHandshakeReplyForTest(reply4) && panelEvents == 1,
+                    "Duplicate variant 4 reply must not fire PanelChanged");
+
+                byte[] reply5 = new byte[16];
+                reply5[0] = 0x03; reply5[1] = 0xFF; reply5[8] = 5;
+                Assert(drv.ApplyHandshakeReplyForTest(reply5) && panelEvents == 2 && drv.NativeWidth == 440 && drv.NativeHeight == 1920,
+                    "Variant 5 did not update dimensions or fire PanelChanged");
+
+                byte[] replyDefault = new byte[16];
+                replyDefault[0] = 0x03; replyDefault[1] = 0xFF; replyDefault[8] = 0;
+                Assert(drv.ApplyHandshakeReplyForTest(replyDefault) && panelEvents == 3 && drv.NativeWidth == 1920 && drv.NativeHeight == 462,
+                    "Default variant reply did not revert to 1920x462");
+
+                // Short reply must be ignored safely
+                Assert(!drv.ApplyHandshakeReplyForTest(new byte[4]) && panelEvents == 3,
+                    "Short handshake reply must be ignored");
             }
         }
     }

@@ -2,6 +2,21 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 
+namespace LcdFusion
+{
+    internal sealed class DirectSendResult
+    {
+        public DirectSendResult(bool success, string message)
+        {
+            Success = success;
+            Message = message ?? "";
+        }
+
+        public bool Success { get; }
+        public string Message { get; }
+    }
+}
+
 namespace LcdFusion.Drivers
 {
     internal enum DriverTransportKind
@@ -74,6 +89,38 @@ namespace LcdFusion.Drivers
         public bool SupportsAnyBrightness
         {
             get { return SupportsHardwareBrightness || SupportsSoftwareBrightness; }
+        }
+    }
+
+    internal interface IDynamicPanelDriver
+    {
+        event Action PanelChanged;
+    }
+
+    internal interface IRefreshableDriver
+    {
+        int RefreshIntervalMs { get; }
+        DirectSendResult RefreshCurrentFrame();
+    }
+
+    internal interface IPanelConfigurableDriver
+    {
+        string PanelMode { get; }
+        bool IsAutoMode { get; }
+        string CurrentPanelKey { get; }
+        string DetectedSerial { get; }
+        void ConfigurePanel(string mode, string fallbackKey = null);
+        bool TryProbePanel();
+    }
+
+    internal static class DriverExtensions
+    {
+        public static T AsCapability<T>(this ILcdDriver driver) where T : class
+        {
+            if (driver == null) return null;
+            if (driver is T direct) return direct;
+            var host = driver as LcdFusion.Drivers.Common.AsyncDriverHost;
+            return host != null ? host.Inner as T : null;
         }
     }
 

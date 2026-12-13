@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -21,24 +22,48 @@ namespace LcdFusion
         public string NameKey;
         public string DefaultAccentHex;
 
-        public string DisplayName { get { return Loc.T(NameKey); } }
+        public string DisplayName
+        {
+            get { return Loc.T(NameKey); }
+        }
     }
 
-    // Renders 4 built-in adaptive hardware telemetry dashboards (pure GDI+, zero external deps).
+    // Renders 12 built-in adaptive hardware telemetry dashboards (pure GDI+, zero external deps).
     // Automatically adapts layout to square, circular-masked, tall portrait, and ultra-wide strip panels.
-    internal static class DashboardRenderer
+    internal static partial class DashboardRenderer
     {
         public const string DefaultId = "glacier-ring";
         public const string MinimalTypoId = "minimal-typo";
         public const string CyberHudId = "cyber-hud";
         public const string ZenClockId = "zen-clock";
+        public const string AnalogChronoId = "analog-chrono";
+        public const string RetroTerminalId = "retro-terminal";
+        public const string AuroraWaveId = "aurora-wave";
+        public const string VaporGridId = "vapor-grid";
+        public const string TachometerId = "tachometer";
+        public const string MatrixGridId = "matrix-grid";
+        public const string ThermalBarsId = "thermal-bars";
+        public const string PixelArcadeId = "pixel-arcade";
+
+        public static bool IsAnimated(string dashboardId)
+        {
+            return false;
+        }
 
         public static readonly DashboardPresetInfo[] Presets =
         {
-            new DashboardPresetInfo { Id = DefaultId,     NameKey = "dash.glacierRing", DefaultAccentHex = "#5E8BFF" },
-            new DashboardPresetInfo { Id = MinimalTypoId, NameKey = "dash.minimalTypo", DefaultAccentHex = "#34D399" },
-            new DashboardPresetInfo { Id = CyberHudId,    NameKey = "dash.cyberHud",    DefaultAccentHex = "#38BDF8" },
-            new DashboardPresetInfo { Id = ZenClockId,    NameKey = "dash.zenClock",    DefaultAccentHex = "#E2E8F0" }
+            new DashboardPresetInfo { Id = DefaultId,       NameKey = "dash.glacierRing",   DefaultAccentHex = "#5E8BFF" },
+            new DashboardPresetInfo { Id = MinimalTypoId,   NameKey = "dash.minimalTypo",   DefaultAccentHex = "#34D399" },
+            new DashboardPresetInfo { Id = CyberHudId,      NameKey = "dash.cyberHud",      DefaultAccentHex = "#38BDF8" },
+            new DashboardPresetInfo { Id = ZenClockId,      NameKey = "dash.zenClock",      DefaultAccentHex = "#E2E8F0" },
+            new DashboardPresetInfo { Id = AnalogChronoId,  NameKey = "dash.analogChrono",  DefaultAccentHex = "#F59E0B" },
+            new DashboardPresetInfo { Id = RetroTerminalId, NameKey = "dash.retroTerminal", DefaultAccentHex = "#22C55E" },
+            new DashboardPresetInfo { Id = AuroraWaveId,    NameKey = "dash.auroraWave",    DefaultAccentHex = "#A855F7" },
+            new DashboardPresetInfo { Id = VaporGridId,     NameKey = "dash.vaporGrid",     DefaultAccentHex = "#EC4899" },
+            new DashboardPresetInfo { Id = TachometerId,    NameKey = "dash.tachometer",    DefaultAccentHex = "#EF4444" },
+            new DashboardPresetInfo { Id = MatrixGridId,    NameKey = "dash.matrixGrid",    DefaultAccentHex = "#06B6D4" },
+            new DashboardPresetInfo { Id = ThermalBarsId,   NameKey = "dash.thermalBars",   DefaultAccentHex = "#F97316" },
+            new DashboardPresetInfo { Id = PixelArcadeId,   NameKey = "dash.pixelArcade",   DefaultAccentHex = "#FACC15" }
         };
 
         private static readonly Color CanvasBgTop = Color.FromArgb(9, 12, 20);
@@ -46,14 +71,132 @@ namespace LcdFusion
         private static readonly Color TextPrimary = Color.FromArgb(242, 246, 252);
         private static readonly Color TextMuted = Color.FromArgb(136, 150, 174);
         private static readonly Color TrackDark = Color.FromArgb(46, 255, 255, 255);
+        private static readonly double[] FallbackCoreLoads = { 18, 32, 26, 44, 30, 22, 38, 25 };
+
+        private static readonly SensorReading MockThumbnailSensors = new SensorReading
+        {
+            Available = true,
+            HasCpuTemp = true, CpuTempC = 42,
+            HasCpuLoad = true, CpuLoad = 28,
+            HasCpuClock = true, CpuClockMhz = 4850,
+            HasCpuPower = true, CpuPowerW = 54,
+            HasGpuTemp = true, GpuTempC = 51,
+            HasGpuLoad = true, GpuLoad = 44,
+            HasGpuClock = true, GpuClockMhz = 2420,
+            HasGpuPower = true, GpuPowerW = 148,
+            HasGpuVram = true, GpuVramUsedMb = 5400, GpuVramTotalMb = 12288,
+            HasRamLoad = true, RamLoad = 46, RamUsedGb = 14.7, RamTotalGb = 32.0,
+            CpuCoreLoads = new double[] { 22, 48, 35, 68, 41, 29, 55, 33 }
+        };
+
+        // Thread-local GDI+ resource cache (GDI+ Font/StringFormat/Brush/Pen are not thread-safe).
+        private sealed class GdiCache
+        {
+            public readonly Dictionary<long, Font> Fonts = new Dictionary<long, Font>(64);
+            public readonly Dictionary<int, SolidBrush> Brushes = new Dictionary<int, SolidBrush>(64);
+            public readonly Dictionary<int, TextureBrush> ScanlineBrushes = new Dictionary<int, TextureBrush>(8);
+            public readonly Dictionary<int, TextureBrush> DotGridBrushes = new Dictionary<int, TextureBrush>(8);
+            public readonly StringFormat FmtCenter = new StringFormat(StringFormatFlags.NoWrap) { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            public readonly StringFormat FmtNear = new StringFormat(StringFormatFlags.NoWrap) { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center };
+            public readonly StringFormat FmtFar = new StringFormat(StringFormatFlags.NoWrap) { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
+            public readonly Pen DividerPen = new Pen(Color.FromArgb(32, 255, 255, 255), 1f);
+            public readonly Pen BaseLinePen = new Pen(Color.FromArgb(45, 255, 255, 255), 1f);
+
+            public Font GetFont(bool mono, float px, FontStyle style)
+            {
+                int qPx = (int)Math.Round(Math.Max(7f, px) * 2f); // 0.5px quantization
+                long key = ((long)(mono ? 1 : 0) << 40) | ((long)((int)style & 0xF) << 32) | (uint)qPx;
+                Font f;
+                if (!Fonts.TryGetValue(key, out f))
+                {
+                    if (Fonts.Count >= 128)
+                    {
+                        foreach (Font old in Fonts.Values) old.Dispose();
+                        Fonts.Clear();
+                    }
+                    f = new Font(mono ? "Consolas" : "Segoe UI", qPx * 0.5f, style, GraphicsUnit.Pixel);
+                    Fonts[key] = f;
+                }
+                return f;
+            }
+
+            public SolidBrush GetBrush(Color color)
+            {
+                int argb = color.ToArgb();
+                SolidBrush br;
+                if (!Brushes.TryGetValue(argb, out br))
+                {
+                    if (Brushes.Count >= 128)
+                    {
+                        foreach (SolidBrush old in Brushes.Values) old.Dispose();
+                        Brushes.Clear();
+                    }
+                    br = new SolidBrush(color);
+                    Brushes[argb] = br;
+                }
+                return br;
+            }
+
+            public TextureBrush GetScanlineBrush(int step)
+            {
+                TextureBrush tb;
+                if (!ScanlineBrushes.TryGetValue(step, out tb))
+                {
+                    using (var tile = new Bitmap(1, step, PixelFormat.Format32bppPArgb))
+                    {
+                        tile.SetPixel(0, 0, Color.FromArgb(26, 0, 0, 0));
+                        tb = new TextureBrush(tile, WrapMode.Tile);
+                    }
+                    ScanlineBrushes[step] = tb;
+                }
+                return tb;
+            }
+
+            public TextureBrush GetDotGridBrush(int step)
+            {
+                TextureBrush tb;
+                if (!DotGridBrushes.TryGetValue(step, out tb))
+                {
+                    using (var tile = new Bitmap(step, step, PixelFormat.Format32bppPArgb))
+                    using (var tg = Graphics.FromImage(tile))
+                    using (var br = new SolidBrush(Color.FromArgb(20, 255, 255, 255)))
+                    {
+                        int off = step / 2;
+                        tg.FillRectangle(br, off, off, 2, 2);
+                        tb = new TextureBrush(tile, WrapMode.Tile);
+                    }
+                    DotGridBrushes[step] = tb;
+                }
+                return tb;
+            }
+        }
+
+        [ThreadStatic]
+        private static GdiCache _gdiCache;
+
+        private static GdiCache Cache
+        {
+            get { return _gdiCache ?? (_gdiCache = new GdiCache()); }
+        }
 
         public static string NormalizeId(string id)
         {
             if (string.IsNullOrWhiteSpace(id)) return DefaultId;
+            string trimmed = id.Trim();
             for (int i = 0; i < Presets.Length; i++)
-                if (string.Equals(Presets[i].Id, id, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(Presets[i].Id, trimmed, StringComparison.OrdinalIgnoreCase))
                     return Presets[i].Id;
             return DefaultId;
+        }
+
+        public static List<DashboardPresetInfo> GetAllPresets()
+        {
+            return new List<DashboardPresetInfo>(Presets);
+        }
+
+        private static bool HasOpaqueFullBackdrop(string id)
+        {
+            return id == RetroTerminalId || id == AuroraWaveId || id == VaporGridId || id == PixelArcadeId;
         }
 
         public static void Render(Graphics g, string dashboardId, SensorReading sensors, Color accent, int w, int h, bool roundMask)
@@ -65,63 +208,77 @@ namespace LcdFusion
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
 
-            // Deep dark radial-accented backdrop
-            using (var bg = new LinearGradientBrush(new Rectangle(0, 0, w, h), CanvasBgTop, CanvasBgBot, 135f))
-                g.FillRectangle(bg, 0, 0, w, h);
-
-            DrawSubtleGlow(g, accent, w, h);
-
-            // Safe inset region (tighter circular inset when roundMask is active)
-            RectangleF safe = ComputeSafeRect(w, h, roundMask);
             string id = NormalizeId(dashboardId);
+            if (!HasOpaqueFullBackdrop(id))
+            {
+                // Deep dark radial-accented backdrop (skipped for presets that paint 100% opaque backdrops)
+                using (var bg = new LinearGradientBrush(new Rectangle(0, 0, w, h), CanvasBgTop, CanvasBgBot, 135f))
+                    g.FillRectangle(bg, 0, 0, w, h);
+
+                DrawSubtleGlow(g, accent, w, h);
+            }
+
+            RectangleF safe = ComputeSafeRect(w, h, roundMask);
+            DateTime now = DateTime.Now;
 
             switch (id)
             {
                 case MinimalTypoId:
-                    DrawMinimalTypo(g, sensors, accent, safe, roundMask);
+                    DrawMinimalTypo(g, sensors, accent, safe, roundMask, now);
                     break;
                 case CyberHudId:
                     DrawCyberHud(g, sensors, accent, safe, roundMask);
                     break;
                 case ZenClockId:
-                    DrawZenClock(g, sensors, accent, safe, roundMask);
+                    DrawZenClock(g, sensors, accent, safe, roundMask, now);
+                    break;
+                case AnalogChronoId:
+                    DrawAnalogChrono(g, sensors, accent, safe, roundMask, now);
+                    break;
+                case RetroTerminalId:
+                    DrawRetroTerminal(g, sensors, accent, safe, w, h, roundMask, now);
+                    break;
+                case AuroraWaveId:
+                    DrawAuroraWave(g, sensors, accent, safe, w, h, roundMask, now);
+                    break;
+                case VaporGridId:
+                    DrawVaporGrid(g, sensors, accent, safe, w, h, roundMask, now);
+                    break;
+                case TachometerId:
+                    DrawTachometer(g, sensors, accent, safe, roundMask, now);
+                    break;
+                case MatrixGridId:
+                    DrawMatrixGrid(g, sensors, accent, safe, roundMask, now);
+                    break;
+                case ThermalBarsId:
+                    DrawThermalBars(g, sensors, accent, safe, roundMask, now);
+                    break;
+                case PixelArcadeId:
+                    DrawPixelArcade(g, sensors, accent, safe, w, h, roundMask, now);
                     break;
                 default:
-                    DrawGlacierRing(g, sensors, accent, safe, roundMask);
+                    DrawGlacierRing(g, sensors, accent, safe, roundMask, now);
                     break;
             }
         }
 
         public static BitmapSource RenderThumbnail(string dashboardId, Color accent, int w = 160, int h = 96)
         {
-            var mock = new SensorReading
-            {
-                Available = true,
-                HasCpuTemp = true, CpuTempC = 42,
-                HasCpuLoad = true, CpuLoad = 28,
-                HasCpuPower = true, CpuPowerW = 54,
-                HasGpuTemp = true, GpuTempC = 51,
-                HasGpuLoad = true, GpuLoad = 44,
-                HasGpuPower = true, GpuPowerW = 148,
-                HasRamLoad = true, RamLoad = 46,
-                CpuCoreLoads = new double[] { 22, 48, 35, 68, 41, 29, 55, 33 }
-            };
-
-            using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+            using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb))
             {
                 using (Graphics g = Graphics.FromImage(bmp))
                 {
-                    Render(g, dashboardId, mock, accent, w, h, false);
+                    Render(g, dashboardId, MockThumbnailSensors, accent, w, h, false);
                 }
 
                 var rect = new Rectangle(0, 0, w, h);
-                BitmapData data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                BitmapData data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
                 try
                 {
-                    int byteCount = data.Stride * h;
+                    int byteCount = Math.Abs(data.Stride) * h;
                     byte[] pixels = new byte[byteCount];
                     Marshal.Copy(data.Scan0, pixels, 0, byteCount);
-                    BitmapSource src = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, pixels, data.Stride);
+                    BitmapSource src = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgr32, null, pixels, Math.Abs(data.Stride));
                     src.Freeze();
                     return src;
                 }
@@ -166,7 +323,7 @@ namespace LcdFusion
 
         // ---- 1. Glacier Dual Ring ---------------------------------------------------
 
-        private static void DrawGlacierRing(Graphics g, SensorReading s, Color accent, RectangleF r, bool roundMask)
+        private static void DrawGlacierRing(Graphics g, SensorReading s, Color accent, RectangleF r, bool roundMask, DateTime now)
         {
             float aspect = r.Width / Math.Max(1f, r.Height);
             double cpuTemp = s != null && s.HasCpuTemp ? s.CpuTempC : 0;
@@ -179,7 +336,6 @@ namespace LcdFusion
 
             if (aspect >= 1.85f)
             {
-                // Ultra-wide strip: [CPU Ring]  [GPU Ring]  [Time]
                 float ringD = Math.Min(r.Height * 0.88f, r.Width * 0.28f);
                 float cy = r.Top + r.Height * 0.5f;
                 DrawRingGauge(g, r.Left + r.Width * 0.20f, cy, ringD, cpuTemp / 100.0, cpuText, "CPU", accent);
@@ -187,22 +343,20 @@ namespace LcdFusion
 
                 float timeX = r.Left + r.Width * 0.82f;
                 float timePx = Math.Max(10f, Math.Min(r.Height * 0.36f, r.Width * 0.085f));
-                DrawTextCentered(g, DateTime.Now.ToString("HH:mm"), timeX, cy - timePx * 0.14f, timePx, FontStyle.Bold, TextPrimary);
-                DrawTextCentered(g, DateTime.Now.ToString("MM/dd"), timeX, cy + timePx * 0.62f, Math.Max(8f, timePx * 0.42f), FontStyle.Regular, TextMuted);
+                DrawTextCentered(g, now.ToString("HH:mm"), timeX, cy - timePx * 0.14f, timePx, FontStyle.Bold, TextPrimary);
+                DrawTextCentered(g, now.ToString("MM/dd"), timeX, cy + timePx * 0.62f, Math.Max(8f, timePx * 0.42f), FontStyle.Regular, TextMuted);
             }
             else if (aspect <= 0.62f)
             {
-                // Tall portrait: stacked vertical rings + clock at bottom
                 float ringD = Math.Min(r.Width * 0.84f, r.Height * 0.34f);
                 float cx = r.Left + r.Width * 0.5f;
                 DrawRingGauge(g, cx, r.Top + r.Height * 0.24f, ringD, cpuTemp / 100.0, cpuText, cpuSub, accent);
                 DrawRingGauge(g, cx, r.Top + r.Height * 0.60f, ringD, gpuTemp / 100.0, gpuText, gpuSub, gpuAccent);
                 float clkPx = Math.Max(10f, r.Width * 0.16f);
-                DrawTextCentered(g, DateTime.Now.ToString("HH:mm"), cx, r.Top + r.Height * 0.89f, clkPx, FontStyle.Bold, TextMuted);
+                DrawTextCentered(g, now.ToString("HH:mm"), cx, r.Top + r.Height * 0.89f, clkPx, FontStyle.Bold, TextMuted);
             }
             else
             {
-                // Square / Circular / Standard landscape: dual rings side by side + subtle clock below
                 float ringD = Math.Min(r.Width * 0.44f, r.Height * (roundMask ? 0.64f : 0.62f));
                 float cy = r.Top + r.Height * (roundMask ? 0.46f : 0.45f);
                 float gap = ringD * 0.12f;
@@ -213,7 +367,7 @@ namespace LcdFusion
                 DrawRingGauge(g, rightX, cy, ringD, gpuTemp / 100.0, gpuText, "GPU", gpuAccent);
 
                 float subPx = Math.Max(8.5f, r.Height * 0.095f);
-                string footer = DateTime.Now.ToString("HH:mm");
+                string footer = now.ToString("HH:mm");
                 if (s != null && s.HasRamLoad)
                     footer += "  ·  RAM " + RoundInt(s.RamLoad) + "%";
                 DrawTextCentered(g, footer, r.Left + r.Width * 0.5f, r.Top + r.Height * 0.87f, subPx, FontStyle.Regular, TextMuted);
@@ -223,7 +377,8 @@ namespace LcdFusion
         private static void DrawRingGauge(Graphics g, float cx, float cy, float diameter, double fraction, string value, string label, Color color)
         {
             if (diameter < 16f) return;
-            float clamped = (float)Math.Max(0.05, Math.Min(1.0, fraction));
+            double safeFrac = (double.IsNaN(fraction) || double.IsInfinity(fraction)) ? 0.05 : fraction;
+            float clamped = (float)Math.Max(0.05, Math.Min(1.0, safeFrac));
             float stroke = Math.Max(2.5f, diameter * 0.085f);
             float rad = diameter * 0.5f - stroke * 0.5f;
             var arcRect = new RectangleF(cx - rad, cy - rad, rad * 2f, rad * 2f);
@@ -245,12 +400,12 @@ namespace LcdFusion
 
         // ---- 2. Minimal Swiss Typography --------------------------------------------
 
-        private static void DrawMinimalTypo(Graphics g, SensorReading s, Color accent, RectangleF r, bool roundMask)
+        private static void DrawMinimalTypo(Graphics g, SensorReading s, Color accent, RectangleF r, bool roundMask, DateTime now)
         {
             float aspect = r.Width / Math.Max(1f, r.Height);
             string cpuStr = s != null && s.HasCpuTemp ? RoundInt(s.CpuTempC) + "°" : "--";
             string gpuStr = s != null && s.HasGpuTemp ? RoundInt(s.GpuTempC) + "°" : "--";
-            string timeStr = DateTime.Now.ToString("HH:mm");
+            string timeStr = now.ToString("HH:mm");
 
             if (aspect >= 1.6f)
             {
@@ -266,7 +421,7 @@ namespace LcdFusion
                 DrawDividerVertical(g, r.Left + r.Width * 0.335f, r.Top + r.Height * 0.22f, r.Bottom - r.Height * 0.22f);
                 DrawMetricColumn(g, "GPU", gpuStr, x2, cy, lblPx, valPx, TextPrimary);
                 DrawDividerVertical(g, r.Left + r.Width * 0.665f, r.Top + r.Height * 0.22f, r.Bottom - r.Height * 0.22f);
-                DrawMetricColumn(g, DateTime.Now.ToString("ddd").ToUpperInvariant(), timeStr, x3, cy, lblPx, valPx * 0.82f, TextPrimary);
+                DrawMetricColumn(g, now.ToString("ddd").ToUpperInvariant(), timeStr, x3, cy, lblPx, valPx * 0.82f, TextPrimary);
             }
             else if (aspect <= 0.68f)
             {
@@ -278,7 +433,7 @@ namespace LcdFusion
                 DrawDividerHorizontal(g, r.Left + r.Width * 0.20f, r.Right - r.Width * 0.20f, r.Top + r.Height * 0.38f);
                 DrawMetricColumn(g, "GPU", gpuStr, cx, r.Top + r.Height * 0.55f, lblPx, valPx, TextPrimary);
                 DrawDividerHorizontal(g, r.Left + r.Width * 0.20f, r.Right - r.Width * 0.20f, r.Top + r.Height * 0.72f);
-                DrawMetricColumn(g, DateTime.Now.ToString("MM/dd"), timeStr, cx, r.Top + r.Height * 0.86f, lblPx, valPx * 0.78f, TextMuted);
+                DrawMetricColumn(g, now.ToString("MM/dd"), timeStr, cx, r.Top + r.Height * 0.86f, lblPx, valPx * 0.78f, TextMuted);
             }
             else
             {
@@ -307,13 +462,11 @@ namespace LcdFusion
 
         private static void DrawCyberHud(Graphics g, SensorReading s, Color accent, RectangleF r, bool roundMask)
         {
-            // Left accent guide rail
             float railX = r.Left;
             float railW = Math.Max(2f, Math.Min(4f, r.Width * 0.015f));
             if (!roundMask)
             {
-                using (var railBrush = new SolidBrush(accent))
-                    g.FillRectangle(railBrush, railX, r.Top + r.Height * 0.08f, railW, r.Height * 0.84f);
+                g.FillRectangle(Cache.GetBrush(accent), railX, r.Top + r.Height * 0.08f, railW, r.Height * 0.84f);
             }
 
             RectangleF inner = roundMask
@@ -328,7 +481,6 @@ namespace LcdFusion
             float aspect = inner.Width / Math.Max(1f, inner.Height);
             if (aspect >= 1.9f)
             {
-                // Wide strip: left telemetry, right multi-core spectrum
                 float leftW = inner.Width * 0.46f;
                 float valPx = Math.Max(10f, Math.Min(inner.Height * 0.34f, leftW * 0.22f));
                 DrawTextLeft(g, "CPU  " + cpuVal + (cpuSub.Length > 0 ? "  " + cpuSub : ""), inner.Left, inner.Top + inner.Height * 0.28f, valPx, FontStyle.Bold, accent);
@@ -339,7 +491,6 @@ namespace LcdFusion
             }
             else
             {
-                // Square / Tall / Standard: top telemetry row + bottom spectrum bars
                 float valPx = Math.Max(11f, Math.Min(inner.Width * 0.14f, inner.Height * 0.16f));
                 float lblPx = Math.Max(7.5f, valPx * 0.46f);
                 float topY = inner.Top + inner.Height * 0.22f;
@@ -360,46 +511,46 @@ namespace LcdFusion
         {
             double[] loads = (s != null && s.CpuCoreLoads != null && s.CpuCoreLoads.Length > 0)
                 ? s.CpuCoreLoads
-                : new double[] { 18, 32, 26, 44, 30, 22, 38, 25 };
+                : FallbackCoreLoads;
 
             int count = Math.Min(loads.Length, 16);
             float gap = Math.Max(2f, rect.Width * 0.025f);
             float barW = Math.Max(3f, (rect.Width - gap * (count - 1)) / count);
 
-            using (var basePen = new Pen(Color.FromArgb(45, 255, 255, 255), 1f))
-                g.DrawLine(basePen, rect.Left, rect.Bottom, rect.Right, rect.Bottom);
+            g.DrawLine(Cache.BaseLinePen, rect.Left, rect.Bottom, rect.Right, rect.Bottom);
+
+            Color hotCol = Color.FromArgb(248, 113, 113);
+            Color warmCol = BlendColor(accent, Color.FromArgb(251, 191, 36), 0.45f);
+            float radius = Math.Min(3f, barW * 0.4f);
 
             for (int i = 0; i < count; i++)
             {
-                double v = Math.Max(6.0, Math.Min(100.0, loads[i]));
+                double v = Math.Max(6.0, Math.Min(100.0, double.IsNaN(loads[i]) ? 6.0 : loads[i]));
                 float bh = (float)(rect.Height * (v / 100.0));
                 float bx = rect.Left + i * (barW + gap);
                 float by = rect.Bottom - bh;
 
-                Color barCol = v > 80.0
-                    ? Color.FromArgb(248, 113, 113)
-                    : (v > 55.0 ? BlendColor(accent, Color.FromArgb(251, 191, 36), 0.45f) : accent);
-
+                Color barCol = v > 80.0 ? hotCol : (v > 55.0 ? warmCol : accent);
                 using (var br = new LinearGradientBrush(
                     new RectangleF(bx, by, barW, Math.Max(2f, bh)),
                     barCol,
                     Color.FromArgb(80, barCol.R, barCol.G, barCol.B),
                     90f))
                 {
-                    FillRoundedRect(g, br, bx, by, barW, bh, Math.Min(3f, barW * 0.4f));
+                    FillRoundedRect(g, br, bx, by, barW, bh, radius);
                 }
             }
         }
 
         // ---- 4. Zen Clock -----------------------------------------------------------
 
-        private static void DrawZenClock(Graphics g, SensorReading s, Color accent, RectangleF r, bool roundMask)
+        private static void DrawZenClock(Graphics g, SensorReading s, Color accent, RectangleF r, bool roundMask, DateTime now)
         {
             float cx = r.Left + r.Width * 0.5f;
             float aspect = r.Width / Math.Max(1f, r.Height);
 
-            string timeStr = DateTime.Now.ToString("HH:mm");
-            string dateStr = DateTime.Now.ToString("MMM dd · ddd").ToUpperInvariant();
+            string timeStr = now.ToString("HH:mm");
+            string dateStr = now.ToString("MMM dd · ddd").ToUpperInvariant();
             string cpu = s != null && s.HasCpuTemp ? "CPU " + RoundInt(s.CpuTempC) + "°" : "CPU --";
             string gpu = s != null && s.HasGpuTemp ? "GPU " + RoundInt(s.GpuTempC) + "°" : "GPU --";
             string badge = cpu + "   ·   " + gpu;
@@ -420,7 +571,6 @@ namespace LcdFusion
                 DrawTextCentered(g, timeStr, cx, r.Top + r.Height * 0.38f, timePx, FontStyle.Bold, TextPrimary);
                 DrawTextCentered(g, dateStr, cx, r.Top + r.Height * 0.62f, datePx, FontStyle.Regular, TextMuted);
 
-                // Subtle accent dot divider
                 float pillY = r.Top + r.Height * 0.81f;
                 DrawTextCentered(g, badge, cx, pillY, badgePx, FontStyle.Regular, BlendColor(accent, TextPrimary, 0.35f));
             }
@@ -430,36 +580,26 @@ namespace LcdFusion
 
         private static void DrawDividerVertical(Graphics g, float x, float y1, float y2)
         {
-            using (var pen = new Pen(Color.FromArgb(32, 255, 255, 255), 1f))
-                g.DrawLine(pen, x, y1, x, y2);
+            g.DrawLine(Cache.DividerPen, x, y1, x, y2);
         }
 
         private static void DrawDividerHorizontal(Graphics g, float x1, float x2, float y)
         {
-            using (var pen = new Pen(Color.FromArgb(32, 255, 255, 255), 1f))
-                g.DrawLine(pen, x1, y, x2, y);
+            g.DrawLine(Cache.DividerPen, x1, y, x2, y);
         }
 
         private static void DrawTextCentered(Graphics g, string text, float cx, float cy, float px, FontStyle style, Color color)
         {
             if (string.IsNullOrEmpty(text)) return;
-            using (var font = new Font("Segoe UI", Math.Max(7f, px), style, GraphicsUnit.Pixel))
-            using (var brush = new SolidBrush(color))
-            using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-            {
-                g.DrawString(text, font, brush, new RectangleF(cx - 1000f, cy - 500f, 2000f, 1000f), fmt);
-            }
+            GdiCache c = Cache;
+            g.DrawString(text, c.GetFont(false, px, style), c.GetBrush(color), new PointF(cx, cy), c.FmtCenter);
         }
 
         private static void DrawTextLeft(Graphics g, string text, float x, float cy, float px, FontStyle style, Color color)
         {
             if (string.IsNullOrEmpty(text)) return;
-            using (var font = new Font("Segoe UI", Math.Max(7f, px), style, GraphicsUnit.Pixel))
-            using (var brush = new SolidBrush(color))
-            using (var fmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center })
-            {
-                g.DrawString(text, font, brush, new RectangleF(x, cy - 500f, 2000f, 1000f), fmt);
-            }
+            GdiCache c = Cache;
+            g.DrawString(text, c.GetFont(false, px, style), c.GetBrush(color), new PointF(x, cy), c.FmtNear);
         }
 
         private static void FillRoundedRect(Graphics g, System.Drawing.Brush brush, float x, float y, float w, float h, float r)
@@ -471,19 +611,24 @@ namespace LcdFusion
                 g.FillRectangle(brush, x, y, w, h);
                 return;
             }
-            using (var path = new GraphicsPath())
-            {
-                path.AddArc(x, y, d, d, 180, 90);
-                path.AddArc(x + w - d, y, d, d, 270, 90);
-                path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
-                path.AddArc(x, y + h - d, d, d, 90, 90);
-                path.CloseFigure();
+            using (var path = CreateRoundedRectPath(x, y, w, h, d))
                 g.FillPath(brush, path);
-            }
+        }
+
+        private static GraphicsPath CreateRoundedRectPath(float x, float y, float w, float h, float d)
+        {
+            var path = new GraphicsPath();
+            path.AddArc(x, y, d, d, 180, 90);
+            path.AddArc(x + w - d, y, d, d, 270, 90);
+            path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+            path.AddArc(x, y + h - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
         }
 
         private static int RoundInt(double v)
         {
+            if (double.IsNaN(v) || double.IsInfinity(v)) return 0;
             return (int)Math.Round(v, MidpointRounding.AwayFromZero);
         }
 

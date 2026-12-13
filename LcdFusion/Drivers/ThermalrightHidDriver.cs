@@ -66,6 +66,7 @@ namespace LcdFusion.Drivers
 
         public DirectSendResult PushBgra(byte[] bgra, int width, int height, Rectangle? dirtyRect = null)
         {
+            if (_disposed) return new DirectSendResult(false, "Driver disposed.");
             if (bgra == null || width <= 0 || height <= 0)
                 return new DirectSendResult(false, "Invalid BGRA frame.");
 
@@ -78,23 +79,42 @@ namespace LcdFusion.Drivers
             }
             catch (Exception ex)
             {
-                ResetTransport();
+                lock (_sync) { ResetTransport(); }
                 return new DirectSendResult(false, ex.Message);
             }
         }
 
         public DirectSendResult PushBitmap(Bitmap bmp)
         {
+            if (_disposed) return new DirectSendResult(false, "Driver disposed.");
             if (bmp == null) return new DirectSendResult(false, "Invalid bitmap.");
             try
             {
-                byte[] jpeg = ImageEncoders.EncodeJpeg(bmp, MaxJpegBytes, 90);
+                byte[] jpeg;
+                if (_brightness < 100)
+                {
+                    int w = bmp.Width, h = bmp.Height;
+                    byte[] raw = new byte[w * h * 4];
+                    var bd = bmp.LockBits(new Rectangle(0, 0, w, h), System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                    try
+                    {
+                        for (int y = 0; y < h; y++)
+                            System.Runtime.InteropServices.Marshal.Copy(IntPtr.Add(bd.Scan0, y * bd.Stride), raw, y * w * 4, w * 4);
+                    }
+                    finally { bmp.UnlockBits(bd); }
+                    PixelEncoders.ApplyBrightnessInto(raw, raw, raw.Length, _brightness);
+                    jpeg = ImageEncoders.EncodeJpeg(raw, w, h, MaxJpegBytes, 90);
+                }
+                else
+                {
+                    jpeg = ImageEncoders.EncodeJpeg(bmp, MaxJpegBytes, 90);
+                }
                 SendJpeg(jpeg);
                 return new DirectSendResult(true, "Thermalright HID active.");
             }
             catch (Exception ex)
             {
-                ResetTransport();
+                lock (_sync) { ResetTransport(); }
                 return new DirectSendResult(false, ex.Message);
             }
         }

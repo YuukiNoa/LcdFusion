@@ -93,11 +93,12 @@ namespace LcdFusion.Drivers.Hid
             inner[2 + innerLen] = (byte)(sum & 0xFF);
 
             byte[] stuffed = ByteStuff(inner);
+            if (stuffed.Length > ReportSize - 2)
+                throw new InvalidOperationException("AIGO control report exceeds 1024-byte HID report size (" + stuffed.Length + " bytes).");
             byte[] report = new byte[ReportSize];
             report[0] = 0x5A;
-            int copy = Math.Min(stuffed.Length, ReportSize - 2);
-            Buffer.BlockCopy(stuffed, 0, report, 1, copy);
-            report[1 + copy] = 0x5A;
+            Buffer.BlockCopy(stuffed, 0, report, 1, stuffed.Length);
+            report[1 + stuffed.Length] = 0x5A;
             return report;
         }
 

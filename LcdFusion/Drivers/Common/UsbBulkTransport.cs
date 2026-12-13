@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using LibUsbDotNet;
 using LibUsbDotNet.Main;
@@ -6,54 +7,75 @@ using LibUsbDotNet.Main;
 namespace LcdFusion.Drivers.Common
 {
     /// <summary>
-    /// Unified USB Bulk transport backed by LibUsbDotNet (supports both Windows in-box WinUSB.sys and libusb0.sys).
+    /// LibUsbDotNet-backed USB bulk/control transport with cached endpoints to eliminate per-transfer
+    /// endpoint open/dispose overhead (up to 12,000x/sec on Kraken Z / Jonsbo ZC-360).
     /// </summary>
     internal sealed class UsbBulkTransport : IUsbBulkTransport
     {
+        private static readonly byte[] ZeroByte = new byte[1];
+        private static readonly byte[] EmptyBytes = new byte[0];
+
         private readonly object _ioLock = new object();
+        private readonly Dictionary<byte, UsbEndpointWriter> _writers = new Dictionary<byte, UsbEndpointWriter>();
+        private readonly Dictionary<byte, UsbEndpointReader> _readers = new Dictionary<byte, UsbEndpointReader>();
         private UsbDevice _device;
         private IUsbDevice _wholeDevice;
         private int _claimedInterface = -1;
-        private bool _disposed;
+        private volatile bool _disposed;
 
         public bool IsOpen
         {
-            get { return !_disposed && _device != null && _device.IsOpen; }
+            get
+            {
+                UsbDevice d = _device;
+                return !_disposed && d != null && d.IsOpen;
+            }
         }
 
-        public static UsbBulkTransport Open(ushort vid, ushort pid, int interfaceNumber = 0, string serialMatch = null, int deviceIndex = 0)
+        public static UsbBulkTransport Open(ushort vid, ushort pid, int interfaceNumber = 0, string serialNumber = null, int deviceIndex = 0)
         {
-            UsbRegDeviceList all = UsbDevice.AllDevices;
-            UsbRegistry selected = null;
-            int matchCount = 0;
+            UsbRegistry matched = null;
+            int seenIndex = 0;
 
-            foreach (UsbRegistry reg in all)
+            foreach (UsbRegistry reg in UsbDevice.AllDevices)
             {
                 if (reg.Vid != vid || reg.Pid != pid) continue;
-                if (!string.IsNullOrEmpty(serialMatch))
+
+                if (!string.IsNullOrEmpty(serialNumber))
                 {
-                    object snObj;
-                    string sn = reg.DeviceProperties != null && reg.DeviceProperties.TryGetValue("SerialNumber", out snObj)
-                        ? Convert.ToString(snObj) : "";
-                    if (string.IsNullOrEmpty(sn) && !string.IsNullOrEmpty(reg.SymbolicName))
-                        sn = reg.SymbolicName;
-                    if (sn.IndexOf(serialMatch, StringComparison.OrdinalIgnoreCase) < 0)
+                    string sn = "";
+                    try
+                    {
+                        object snObj;
+                        if (reg.DeviceProperties != null && reg.DeviceProperties.TryGetValue("SerialNumber", out snObj) && snObj != null)
+                            sn = snObj.ToString();
+                    }
+                    catch { }
+
+                    if (!string.IsNullOrEmpty(sn) && !string.Equals(sn, serialNumber, StringComparison.OrdinalIgnoreCase))
                         continue;
                 }
-                if (matchCount == deviceIndex)
+
+                if (seenIndex == deviceIndex)
                 {
-                    selected = reg;
+                    matched = reg;
                     break;
                 }
-                matchCount++;
+                seenIndex++;
             }
 
-            if (selected == null)
-                throw new IOException(string.Format("USB device {0:X4}:{1:X4} not found or driver not bound.", vid, pid));
-
-            UsbDevice dev;
-            if (!selected.Open(out dev) || dev == null)
-                throw new IOException(string.Format("Failed to open USB device {0:X4}:{1:X4}.", vid, pid));
+            UsbDevice dev = null;
+            if (matched != null)
+            {
+                if (!matched.Open(out dev) || dev == null)
+                    throw new IOException(string.Format("Failed to open USB device {0:X4}:{1:X4}: {2}", vid, pid, UsbDevice.LastErrorString));
+            }
+            else
+            {
+                dev = UsbDevice.OpenUsbDevice(new UsbDeviceFinder(vid, pid));
+                if (dev == null)
+                    throw new IOException(string.Format("USB device {0:X4}:{1:X4} not found: {2}", vid, pid, UsbDevice.LastErrorString));
+            }
 
             var transport = new UsbBulkTransport { _device = dev };
             try
@@ -62,10 +84,12 @@ namespace LcdFusion.Drivers.Common
                 if (whole != null)
                 {
                     transport._wholeDevice = whole;
-                    whole.SetConfiguration(1);
+                    if (!whole.SetConfiguration(1))
+                        throw new IOException(string.Format("USB SetConfiguration(1) failed for {0:X4}:{1:X4}: {2}", vid, pid, UsbDevice.LastErrorString));
                     if (interfaceNumber >= 0)
                     {
-                        whole.ClaimInterface(interfaceNumber);
+                        if (!whole.ClaimInterface(interfaceNumber))
+                            throw new IOException(string.Format("USB ClaimInterface({0}) failed for {1:X4}:{2:X4}: {3}", interfaceNumber, vid, pid, UsbDevice.LastErrorString));
                         transport._claimedInterface = interfaceNumber;
                     }
                 }
@@ -78,6 +102,30 @@ namespace LcdFusion.Drivers.Common
             return transport;
         }
 
+        private UsbEndpointWriter GetWriterLocked(byte endpointOut)
+        {
+            byte key = (byte)(endpointOut & 0x0F);
+            UsbEndpointWriter writer;
+            if (!_writers.TryGetValue(key, out writer) || writer == null || writer.IsDisposed)
+            {
+                writer = _device.OpenEndpointWriter((WriteEndpointID)key, EndpointType.Bulk);
+                _writers[key] = writer;
+            }
+            return writer;
+        }
+
+        private UsbEndpointReader GetReaderLocked(byte endpointIn, int minBufferSize)
+        {
+            byte key = (byte)(endpointIn | 0x80);
+            UsbEndpointReader reader;
+            if (!_readers.TryGetValue(key, out reader) || reader == null || reader.IsDisposed)
+            {
+                reader = _device.OpenEndpointReader((ReadEndpointID)key, Math.Max(minBufferSize, 4096), EndpointType.Bulk);
+                _readers[key] = reader;
+            }
+            return reader;
+        }
+
         public void WriteBulk(byte endpointOut, byte[] buffer, int offset, int length, int timeoutMs = 5000)
         {
             if (buffer == null) throw new ArgumentNullException("buffer");
@@ -86,16 +134,13 @@ namespace LcdFusion.Drivers.Common
             lock (_ioLock)
             {
                 EnsureOpen();
-                WriteEndpointID epId = (WriteEndpointID)(endpointOut & 0x0F);
-                using (UsbEndpointWriter writer = _device.OpenEndpointWriter(epId, EndpointType.Bulk))
-                {
-                    int written;
-                    ErrorCode ec = writer.Write(buffer, offset, length, timeoutMs, out written);
-                    if (ec != ErrorCode.None)
-                        throw new IOException("USB bulk write failed on EP 0x" + endpointOut.ToString("X2") + ": " + ec);
-                    if (written != length)
-                        throw new IOException("USB bulk short write: " + written + " / " + length);
-                }
+                UsbEndpointWriter writer = GetWriterLocked(endpointOut);
+                int written;
+                ErrorCode ec = writer.Write(buffer, offset, length, timeoutMs, out written);
+                if (ec != ErrorCode.None)
+                    throw new IOException("USB bulk write failed on EP 0x" + endpointOut.ToString("X2") + ": " + ec);
+                if (written != length)
+                    throw new IOException("USB bulk short write: " + written + " / " + length);
             }
         }
 
@@ -107,15 +152,12 @@ namespace LcdFusion.Drivers.Common
             lock (_ioLock)
             {
                 EnsureOpen();
-                ReadEndpointID epId = (ReadEndpointID)(endpointIn | 0x80);
-                using (UsbEndpointReader reader = _device.OpenEndpointReader(epId, Math.Max(length, 512), EndpointType.Bulk))
-                {
-                    int read;
-                    ErrorCode ec = reader.Read(buffer, offset, length, timeoutMs, out read);
-                    if (ec != ErrorCode.None && ec != ErrorCode.IoTimedOut)
-                        throw new IOException("USB bulk read failed on EP 0x" + endpointIn.ToString("X2") + ": " + ec);
-                    return read;
-                }
+                UsbEndpointReader reader = GetReaderLocked(endpointIn, length);
+                int read;
+                ErrorCode ec = reader.Read(buffer, offset, length, timeoutMs, out read);
+                if (ec != ErrorCode.None && ec != ErrorCode.IoTimedOut)
+                    throw new IOException("USB bulk read failed on EP 0x" + endpointIn.ToString("X2") + ": " + ec);
+                return read;
             }
         }
 
@@ -124,12 +166,11 @@ namespace LcdFusion.Drivers.Common
             lock (_ioLock)
             {
                 EnsureOpen();
-                WriteEndpointID epId = (WriteEndpointID)(endpointOut & 0x0F);
-                using (UsbEndpointWriter writer = _device.OpenEndpointWriter(epId, EndpointType.Bulk))
-                {
-                    int written;
-                    writer.Write(new byte[1], 0, 0, timeoutMs, out written);
-                }
+                UsbEndpointWriter writer = GetWriterLocked(endpointOut);
+                int written;
+                ErrorCode ec = writer.Write(ZeroByte, 0, 0, timeoutMs, out written);
+                if (ec != ErrorCode.None)
+                    throw new IOException("USB ZLP write failed on EP 0x" + endpointOut.ToString("X2") + ": " + ec);
             }
         }
 
@@ -140,7 +181,7 @@ namespace LcdFusion.Drivers.Common
                 EnsureOpen();
                 var packet = new UsbSetupPacket(requestType, request, (short)value, (short)index, (short)length);
                 int transferred;
-                bool ok = _device.ControlTransfer(ref packet, buffer ?? new byte[0], length, out transferred);
+                bool ok = _device.ControlTransfer(ref packet, buffer ?? EmptyBytes, length, out transferred);
                 if (!ok)
                     throw new IOException("USB control transfer failed: req=0x" + request.ToString("X2"));
                 return transferred;
@@ -159,18 +200,32 @@ namespace LcdFusion.Drivers.Common
             {
                 if (_disposed) return;
                 _disposed = true;
+
+                foreach (UsbEndpointWriter w in _writers.Values)
+                {
+                    try { if (w != null) w.Dispose(); } catch { }
+                }
+                _writers.Clear();
+
+                foreach (UsbEndpointReader r in _readers.Values)
+                {
+                    try { if (r != null) r.Dispose(); } catch { }
+                }
+                _readers.Clear();
+
                 try
                 {
                     if (_wholeDevice != null && _claimedInterface >= 0)
                         _wholeDevice.ReleaseInterface(_claimedInterface);
                 }
                 catch { }
+
                 try
                 {
-                    if (_device != null && _device.IsOpen)
-                        _device.Close();
+                    if (_device != null) _device.Close();
                 }
                 catch { }
+
                 _wholeDevice = null;
                 _device = null;
             }

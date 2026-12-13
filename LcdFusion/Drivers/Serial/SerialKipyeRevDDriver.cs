@@ -71,15 +71,31 @@ namespace LcdFusion.Drivers.Serial
             port.Write(cmd, 0, cmd.Length);
         }
 
+        private byte[] _txBuffer;
+
         protected override void OnSendRegion(ISerialTransport port, byte[] bgra, int width, int height, Rectangle region)
         {
             byte[] win = BuildWindowCommand(region.X, region.Y, region.X + region.Width - 1, region.Y + region.Height - 1);
             port.Write(win, 0, win.Length);
 
             byte[] pixels = PixelEncoders.ToRgb565(bgra, width, height, bigEndian: true, region: region);
-            List<byte[]> packets = PacketizePixels(pixels);
-            for (int i = 0; i < packets.Count; i++)
-                port.Write(packets[i], 0, packets[i].Length);
+            // Coalesce all 64-byte (0x50 + 63B) packets into one contiguous buffer -> 1 SerialPort.Write instead of ~4,877 syscalls.
+            const int payloadSize = 63;
+            int chunks = (pixels.Length + payloadSize - 1) / payloadSize;
+            int totalBytes = pixels.Length + chunks;
+            if (_txBuffer == null || _txBuffer.Length < totalBytes)
+                _txBuffer = new byte[totalBytes];
+
+            int dst = 0;
+            for (int off = 0; off < pixels.Length; off += payloadSize)
+            {
+                int take = Math.Min(payloadSize, pixels.Length - off);
+                _txBuffer[dst++] = 0x50;
+                Buffer.BlockCopy(pixels, off, _txBuffer, dst, take);
+                dst += take;
+            }
+            if (dst > 0)
+                port.Write(_txBuffer, 0, dst);
         }
 
         protected override void OnScreenOff(ISerialTransport port)

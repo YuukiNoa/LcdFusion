@@ -6,14 +6,15 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
-using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Shell;
 using System.Windows.Threading;
@@ -24,17 +25,32 @@ namespace LcdFusion
 {
     internal sealed class MainWindow : Window
     {
+        private static readonly LinearGradientBrush DrawerEdgeShadowBrush = CreateDrawerEdgeShadowBrush();
+
+        private static LinearGradientBrush CreateDrawerEdgeShadowBrush()
+        {
+            var b = new LinearGradientBrush(
+                Color.FromArgb(0, 0, 0, 0),
+                Color.FromArgb(108, 0, 0, 0),
+                new Point(0, 0),
+                new Point(1, 0));
+            b.Freeze();
+            return b;
+        }
+
         private readonly ContentEngine _engine;
         private readonly AppSettings _settings;
         private readonly List<ScreenViewModel> _screens = new List<ScreenViewModel>();
         private readonly Dictionary<string, ScreenViewModel> _screenMap =
             new Dictionary<string, ScreenViewModel>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<IDynamicPanelDriver> _panelDriverSubs = new HashSet<IDynamicPanelDriver>();
 
         private Border _windowShell;
         private Button _settingsBtn;
         private Button _maxRestoreBtn;
         private OverviewStageView _overviewStage;
         private FocusStageView _focusStage;
+        private Grid _rightDrawerWrapper;
         private Border _rightDrawerHost;
         private EditDrawerView _editDrawer;
         private SettingsDrawerView _settingsDrawer;
@@ -49,8 +65,10 @@ namespace LcdFusion
         private bool _transitioning;
         private int _transitionSeq;
         private bool _hasInitialScan;
+        private volatile bool _startupProfileLoaded;
         private bool _isFirstLaunchNoProfile;
         private DeviceSnapshot _snapshot;
+        private string _lastSnapshotUiSig = "";
         private bool _lastMythRunning;
         private bool _lastTrccRunning;
 
@@ -61,13 +79,33 @@ namespace LcdFusion
         private bool _autoStart;
         private volatile bool _valkProbedThisSession;
         private volatile bool _refreshing;
+        private volatile bool _disposed;
 
-        private bool _renderingHooked;
+        // Event-driven preview updates (0 Hz when static or powered off)
+        private volatile bool _previewActive;
+        private int _previewDispatchPending;
         private bool _windowOccluded;
         private long _lastStatusRefreshMs = -10000;
         private readonly Stopwatch _uiClock = Stopwatch.StartNew();
         private readonly DispatcherTimer _statusTimer;
         private readonly DispatcherTimer _autoSaveTimer;
+
+        // Throttled off-UI-thread brightness writes
+        private readonly DispatcherTimer _brightnessTimer;
+        private readonly Dictionary<string, int> _pendingBrightness =
+            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        // Serialized power toggle queue (prevents UI freeze on hardware Stop() while preserving order)
+        private readonly object _powerIoLock = new object();
+
+        // Split & serialized single-flight auto-save state
+        private bool _profileDirty;
+        private bool _settingsDirty;
+        private readonly object _saveQueueLock = new object();
+        private readonly object _saveIoLock = new object();
+        private ProfileData _queuedProfileSave;
+        private AppSettings _queuedSettingsSave;
+        private bool _saveWorkerRunning;
 
         private HwndSource _hwndSource;
         private IntPtr _displayPowerNotifyHandle;
@@ -78,7 +116,8 @@ namespace LcdFusion
 
         public MainWindow()
         {
-            Resources.MergedDictionaries.Add(Theme.Build());
+            if (Application.Current == null || Application.Current.Resources.MergedDictionaries.Count == 0)
+                Resources.MergedDictionaries.Add(Theme.Shared);
 
             _settings = ProfileService.LoadSettings();
             if (!string.IsNullOrEmpty(_settings.Lang) && Array.IndexOf(Loc.Codes, _settings.Lang) >= 0)
@@ -89,38 +128,17 @@ namespace LcdFusion
             _settings.ValkyriePanel = string.IsNullOrWhiteSpace(_settings.ValkyriePanel) ? "auto" : _settings.ValkyriePanel;
             _settings.BoWeiBrightness = _settings.BoWeiBrightness >= 0 && _settings.BoWeiBrightness <= 100
                 ? _settings.BoWeiBrightness
-                : BoWeiDirectService.DefaultBrightness;
+                : 100;
             _settings.WallpaperGpu = GpuCatalog.NormalizeKey(_settings.WallpaperGpu);
             _screenOffBehavior = ContentEngine.ParseScreenOffBehavior(_settings.ScreenOffBehavior);
             _wallpaperMaxFps = ContentEngine.NormalizeWallpaperMaxFps(_settings.WallpaperMaxFps);
             _wallpaperRenderScale = ContentEngine.NormalizeWallpaperRenderScale(_settings.WallpaperRenderScale);
-            _availableGpus = GpuCatalog.EnumerateGpus();
-            _autoStart = AutoStartService.IsEnabled();
-
-            ValkyrieDirectService.ConfigurePanel(_settings.ValkyriePanel, _settings.LastDetectedValkyriePanel ?? "");
-            BoWeiDirectService.SetBrightness(_settings.BoWeiBrightness);
-            if (ValkyrieDirectService.IsAutoMode && !VendorService.IsMythCoolRunning())
-            {
-                try
-                {
-                    if (ValkyrieDirectService.TryProbePanel())
-                    {
-                        _settings.LastDetectedValkyriePanel = ValkyrieDirectService.CurrentPanelKey;
-                        _valkProbedThisSession = true;
-                    }
-                    else if (!string.IsNullOrEmpty(ValkyrieDirectService.DetectedSerial))
-                    {
-                        _valkProbedThisSession = true;
-                    }
-                }
-                catch { }
-            }
 
             _engine = new ContentEngine(_settings.ValkyrieRotation, _settings.BoWeiRotation, _settings.ThermalrightRotation);
             _engine.ConfigureWallpaper(_settings.WallpaperRendererPath ?? "", _settings.WallpaperAssetsDir ?? "");
-            _engine.SetWallpaperGpu(_settings.WallpaperGpu, _availableGpus);
             _engine.SetScreenOffBehavior(_screenOffBehavior);
             _engine.SetWallpaperPerformance(_wallpaperMaxFps, _wallpaperRenderScale);
+            _engine.PreviewFrameReady += OnEnginePreviewFrameReady;
 
             Title = "LcdFusion";
             Width = 980;
@@ -135,44 +153,26 @@ namespace LcdFusion
             Icon = BuildWindowIcon();
             Theme.ApplyCustomChrome(this);
 
-            // Restore last session (falling back cleanly to legacy named profile if present)
-            ProfileData startupProfile = ProfileService.LoadLast();
-            if (startupProfile == null && !string.IsNullOrEmpty(_settings.LastProfile))
-                startupProfile = ProfileService.Load(_settings.LastProfile);
-
-            bool autoStream = startupProfile == null || startupProfile.Streaming;
-            if (startupProfile != null)
-            {
-                _engine.Apply(startupProfile);
-                _engine.SetTargets(startupProfile.TargetValk, startupProfile.TargetBoWei, startupProfile.TargetThermal);
-            }
-            else
-            {
-                _isFirstLaunchNoProfile = true;
-                _engine.SetTargets(true, BoWeiDirectService.IsDevicePresent(), false);
-                _engine.Edit(ScreenId.Valkyrie, s => s.RoundMask = _settings.GetRoundMask(ScreenKeys.Valkyrie));
-                _engine.Edit(ScreenId.BoWei, s => s.RoundMask = _settings.GetRoundMask(ScreenKeys.BoWei));
-                _engine.Edit(ScreenId.Thermalright, s => s.RoundMask = _settings.GetRoundMask(ScreenKeys.Thermalright));
-            }
-
             Content = BuildWindowUi();
-
-            if (autoStream) _engine.StartStreaming();
-            else _engine.Start();
 
             _autoSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
             _autoSaveTimer.Tick += delegate
             {
                 _autoSaveTimer.Stop();
-                FlushAutoSave();
+                FlushAutoSaveAsync();
+            };
+
+            _brightnessTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
+            _brightnessTimer.Tick += delegate
+            {
+                _brightnessTimer.Stop();
+                FlushPendingBrightnessAsync();
             };
 
             _statusTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
             _statusTimer.Tick += OnStatusTimerTick;
             _statusTimer.Start();
 
-            ValkyrieDirectService.PanelChanged += OnHardwarePanelChanged;
-            BoWeiDirectService.PanelChanged += OnHardwarePanelChanged;
             Loc.Changed += OnLanguageChanged;
             try { SystemEvents.SessionSwitch += OnSessionSwitch; } catch { }
 
@@ -186,7 +186,85 @@ namespace LcdFusion
 
             SetupTray();
             SetPreviewRendering(false);
-            RefreshStatus();
+
+            // Offload slow GPU enumeration, schtasks auto-start check, USB panel probing, and profile
+            // deserialization/wallpaper spawn off the UI thread so the main window appears instantly.
+            StartBackgroundInitialization();
+        }
+
+        private void StartBackgroundInitialization()
+        {
+            AppSettings initSettings = _settings.DeepCloneForSave();
+            Task.Run(delegate
+            {
+                List<GpuAdapterInfo> gpus = null;
+                bool autoStart = false;
+                bool firstLaunchNoProfile = false;
+
+                try { gpus = GpuCatalog.EnumerateGpus(); }
+                catch { gpus = new List<GpuAdapterInfo>(); }
+
+                try { autoStart = AutoStartService.IsEnabled(); }
+                catch { autoStart = false; }
+
+                if (_disposed) return;
+
+                try { _engine.SetWallpaperGpu(initSettings.WallpaperGpu, gpus); } catch { }
+
+                if (_disposed) return;
+
+                try
+                {
+                    ProfileData startupProfile = ProfileService.LoadLast();
+                    if (startupProfile == null && !string.IsNullOrEmpty(initSettings.LastProfile))
+                        startupProfile = ProfileService.Load(initSettings.LastProfile);
+
+                    bool autoStream = startupProfile == null || startupProfile.Streaming;
+                    if (startupProfile != null)
+                    {
+                        _engine.Apply(startupProfile);
+                        _engine.SetTargets(startupProfile.TargetValk, startupProfile.TargetBoWei, startupProfile.TargetThermal);
+                    }
+                    else
+                    {
+                        firstLaunchNoProfile = true;
+                        _engine.SetTargets(true, true, true);
+                        _engine.Edit(ScreenId.Valkyrie, s => s.RoundMask = initSettings.GetRoundMask(ScreenKeys.Valkyrie));
+                        _engine.Edit(ScreenId.BoWei, s => s.RoundMask = initSettings.GetRoundMask(ScreenKeys.BoWei));
+                        _engine.Edit(ScreenId.Thermalright, s => s.RoundMask = initSettings.GetRoundMask(ScreenKeys.Thermalright));
+                    }
+
+                    _startupProfileLoaded = true;
+                    if (!_disposed)
+                    {
+                        if (autoStream) _engine.StartStreaming();
+                        else _engine.Start();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Error("Startup", "Background profile startup failed", ex);
+                    _startupProfileLoaded = true;
+                    if (!_disposed) _engine.StartStreaming();
+                }
+
+                if (_disposed || Dispatcher.HasShutdownStarted) return;
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (_disposed) return;
+                        _availableGpus = gpus ?? new List<GpuAdapterInfo>();
+                        _autoStart = autoStart;
+                        if (firstLaunchNoProfile)
+                            _isFirstLaunchNoProfile = true;
+                        if (_settingsWindow != null)
+                            _settingsDrawer.Bind(BuildSettingsSnapshot());
+                        RefreshStatus();
+                    }));
+                }
+                catch { }
+            });
         }
 
         // ---- UI Shell Construction --------------------------------------------------
@@ -239,12 +317,12 @@ namespace LcdFusion
             _focusStage.PowerToggled += OnToggleScreenPower;
             _focusStage.RotateClicked += OnRotateScreen;
             _focusStage.RoundMaskToggled += OnToggleRoundMask;
-            _focusStage.TransformChanged += delegate { ScheduleAutoSave(); };
+            _focusStage.TransformChanged += delegate { ScheduleAutoSave(profileDirty: true, settingsDirty: false); };
             stageHost.Children.Add(_focusStage);
 
             body.Children.Add(stageHost);
 
-            // Right Slide-in Drawer Host (320px)
+            // Right Slide-in Drawer Host (320px) with shader-free frozen gradient shadow strip
             _editDrawer = new EditDrawerView();
             _editDrawer.SceneChanged += OnDrawerSceneChanged;
             _editDrawer.BrightnessChanged += OnBrightnessChanged;
@@ -267,21 +345,30 @@ namespace LcdFusion
             _rightDrawerHost = new Border
             {
                 Width = 320,
-                Visibility = Visibility.Collapsed,
-                BorderThickness = new Thickness(1, 0, 0, 0),
-                RenderTransform = _drawerTranslate,
-                Effect = new DropShadowEffect
-                {
-                    Color = Colors.Black,
-                    BlurRadius = 32,
-                    ShadowDepth = 0,
-                    Opacity = 0.45
-                }
+                BorderThickness = new Thickness(1, 0, 0, 0)
             };
             _rightDrawerHost.SetResourceReference(Border.BackgroundProperty, "DrawerBg");
             _rightDrawerHost.SetResourceReference(Border.BorderBrushProperty, "BorderSoft");
-            Grid.SetColumn(_rightDrawerHost, 1);
-            body.Children.Add(_rightDrawerHost);
+
+            var shadowStrip = new Border
+            {
+                Width = 16,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(-16, 0, 0, 0),
+                Background = DrawerEdgeShadowBrush,
+                IsHitTestVisible = false
+            };
+
+            _rightDrawerWrapper = new Grid
+            {
+                Width = 320,
+                Visibility = Visibility.Collapsed,
+                RenderTransform = _drawerTranslate
+            };
+            _rightDrawerWrapper.Children.Add(shadowStrip);
+            _rightDrawerWrapper.Children.Add(_rightDrawerHost);
+            Grid.SetColumn(_rightDrawerWrapper, 1);
+            body.Children.Add(_rightDrawerWrapper);
 
             Grid.SetRow(body, 1);
             root.Children.Add(body);
@@ -409,9 +496,9 @@ namespace LcdFusion
 
         private void ResetDrawerTransformAndOpacity()
         {
-            _rightDrawerHost.BeginAnimation(OpacityProperty, null);
+            _rightDrawerWrapper.BeginAnimation(OpacityProperty, null);
             _drawerTranslate.BeginAnimation(TranslateTransform.XProperty, null);
-            _rightDrawerHost.Opacity = 1.0;
+            _rightDrawerWrapper.Opacity = 1.0;
             _drawerTranslate.X = 0.0;
         }
 
@@ -432,14 +519,26 @@ namespace LcdFusion
 
             fadeOut.Completed += delegate
             {
-                if (seq != _transitionSeq || !string.Equals(_editingScreenKey, screenKey, StringComparison.OrdinalIgnoreCase))
+                if (_disposed || seq != _transitionSeq || !string.Equals(_editingScreenKey, screenKey, StringComparison.OrdinalIgnoreCase))
                     return;
+
+                // Re-verify device didn't unplug during the 170ms fade-out animation.
+                ScreenViewModel liveVm;
+                if (!_screenMap.TryGetValue(screenKey, out liveVm))
+                {
+                    _transitioning = false;
+                    _editingScreenKey = "";
+                    _overviewStage.Visibility = Visibility.Visible;
+                    ResetOverviewTransformAndOpacity();
+                    SyncEnginePreviewTargets();
+                    return;
+                }
 
                 _overviewStage.Visibility = Visibility.Collapsed;
                 ResetOverviewTransformAndOpacity();
 
-                _focusStage.Bind(vm, _engine);
-                _editDrawer.Bind(vm, _engine, _settings.RecentLocalFiles, autoSelectTab: true);
+                _focusStage.Bind(liveVm, _engine);
+                _editDrawer.Bind(liveVm, _engine, _settings.RecentLocalFiles, autoSelectTab: true);
                 _rightDrawerHost.Child = _editDrawer;
 
                 ResetFocusTransformAndOpacity();
@@ -449,9 +548,9 @@ namespace LcdFusion
                 _focusStage.Visibility = Visibility.Visible;
 
                 ResetDrawerTransformAndOpacity();
-                _rightDrawerHost.Opacity = 0.0;
+                _rightDrawerWrapper.Opacity = 0.0;
                 _drawerTranslate.X = 28.0;
-                _rightDrawerHost.Visibility = Visibility.Visible;
+                _rightDrawerWrapper.Visibility = Visibility.Visible;
 
                 var focusFade = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease };
                 var focusZoom = new DoubleAnimation(0.92, 1.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease };
@@ -468,10 +567,11 @@ namespace LcdFusion
                 _focusStage.BeginAnimation(OpacityProperty, focusFade);
                 _focusScale.BeginAnimation(ScaleTransform.ScaleXProperty, focusZoom);
                 _focusScale.BeginAnimation(ScaleTransform.ScaleYProperty, focusZoom);
-                _rightDrawerHost.BeginAnimation(OpacityProperty, drawerFade);
+                _rightDrawerWrapper.BeginAnimation(OpacityProperty, drawerFade);
                 _drawerTranslate.BeginAnimation(TranslateTransform.XProperty, drawerSlide);
 
                 SyncEnginePreviewTargets();
+                SchedulePreviewPump();
             };
 
             _overviewStage.BeginAnimation(OpacityProperty, fadeOut);
@@ -484,9 +584,14 @@ namespace LcdFusion
             if (string.IsNullOrEmpty(_editingScreenKey)) return;
             if (_editDrawer != null)
             {
-                _editDrawer.FlushPendingWpeProps();
-                _editDrawer.CancelPendingThumbDecodes();
+                _editDrawer.Unbind();
             }
+            if (_focusStage != null)
+            {
+                _focusStage.Unbind();
+            }
+            _rightDrawerHost.Child = null;
+
             _editingScreenKey = "";
             _transitioning = false;
             int seq = ++_transitionSeq;
@@ -494,7 +599,7 @@ namespace LcdFusion
             ResetFocusTransformAndOpacity();
             _focusStage.Visibility = Visibility.Collapsed;
             ResetDrawerTransformAndOpacity();
-            _rightDrawerHost.Visibility = Visibility.Collapsed;
+            _rightDrawerWrapper.Visibility = Visibility.Collapsed;
 
             _overviewStage.RefreshAllCards();
             ResetOverviewTransformAndOpacity();
@@ -518,6 +623,7 @@ namespace LcdFusion
             _overviewTranslate.BeginAnimation(TranslateTransform.YProperty, trAnim);
 
             SyncEnginePreviewTargets();
+            SchedulePreviewPump();
         }
 
         private void ToggleSettingsDrawer()
@@ -559,7 +665,8 @@ namespace LcdFusion
                 Background = Brushes.Transparent,
                 Content = frame
             };
-            win.Resources.MergedDictionaries.Add(Theme.Build());
+            if (Application.Current == null || Application.Current.Resources.MergedDictionaries.Count == 0)
+                win.Resources.MergedDictionaries.Add(Theme.Shared);
             WindowChrome.SetWindowChrome(win, new WindowChrome
             {
                 CaptionHeight = 46,
@@ -614,20 +721,43 @@ namespace LcdFusion
 
         private bool ToggleScreenPowerInternal(string screenKey)
         {
-            bool nextOn = !_engine.GetTarget(screenKey);
-            _engine.SetTarget(screenKey, nextOn);
-
             ScreenViewModel vm;
-            if (_screenMap.TryGetValue(screenKey, out vm))
+            bool curOn = _screenMap.TryGetValue(screenKey, out vm) ? vm.IsPoweredOn : _engine.GetTarget(screenKey);
+            bool nextOn = !curOn;
+
+            if (vm != null)
                 vm.IsPoweredOn = nextOn;
 
+            _lastSnapshotUiSig = "";
             if (string.Equals(_editingScreenKey, screenKey, StringComparison.OrdinalIgnoreCase))
                 _focusStage.Refresh();
             else
                 _overviewStage.RefreshAllCards();
 
             SyncEnginePreviewTargets();
-            ScheduleAutoSave();
+
+            // Run driver Stop()/ScreenOff()/SetTarget off the UI thread so USB/HID teardown never freezes UI or tray.
+            string capturedKey = screenKey;
+            bool capturedNext = nextOn;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                lock (_powerIoLock)
+                {
+                    if (_disposed) return;
+                    try { _engine.SetTarget(capturedKey, capturedNext); } catch { }
+                }
+                if (_disposed || Dispatcher.HasShutdownStarted) return;
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (_disposed) return;
+                        ScheduleAutoSave(profileDirty: true, settingsDirty: false);
+                        if (capturedNext) SchedulePreviewPump();
+                    }));
+                }
+                catch { }
+            });
             return nextOn;
         }
 
@@ -649,17 +779,18 @@ namespace LcdFusion
                 vm.LastPreviewSeq = 0;
             }
 
+            _lastSnapshotUiSig = "";
             if (string.Equals(_editingScreenKey, screenKey, StringComparison.OrdinalIgnoreCase))
                 _focusStage.Refresh();
             else
                 _overviewStage.RefreshAllCards();
 
-            ScheduleAutoSave();
+            ScheduleAutoSave(profileDirty: false, settingsDirty: true);
         }
 
         private void OnToggleRoundMask(string screenKey)
         {
-            bool nextMask = !_engine.Scene(screenKey).RoundMask;
+            bool nextMask = !_engine.GetSceneSnapshot(screenKey).RoundMask;
             _engine.Edit(screenKey, s => s.RoundMask = nextMask);
             _settings.SetRoundMask(screenKey, nextMask);
 
@@ -667,51 +798,83 @@ namespace LcdFusion
             if (_screenMap.TryGetValue(screenKey, out vm))
                 vm.RoundMask = nextMask;
 
+            _lastSnapshotUiSig = "";
             if (string.Equals(_editingScreenKey, screenKey, StringComparison.OrdinalIgnoreCase))
                 _focusStage.Refresh();
             _overviewStage.RefreshAllCards();
-            ScheduleAutoSave();
+            ScheduleAutoSave(profileDirty: true, settingsDirty: true);
         }
 
         private void OnDrawerSceneChanged(string screenKey)
         {
             if (string.Equals(_editingScreenKey, screenKey, StringComparison.OrdinalIgnoreCase))
                 _focusStage.Refresh();
-            ScheduleAutoSave();
+            ScheduleAutoSave(profileDirty: true, settingsDirty: false);
         }
 
         private void OnBrightnessChanged(string screenKey, int percent)
         {
-            if (string.Equals(screenKey, ScreenKeys.BoWei, StringComparison.OrdinalIgnoreCase))
+            _settings.SetBrightness(screenKey, percent);
+            _pendingBrightness[screenKey] = percent;
+            if (!_brightnessTimer.IsEnabled)
+                _brightnessTimer.Start();
+            ScheduleAutoSave(profileDirty: false, settingsDirty: true);
+        }
+
+        private void FlushPendingBrightnessAsync()
+        {
+            if (_pendingBrightness.Count == 0) return;
+            var batch = new List<KeyValuePair<string, int>>(_pendingBrightness);
+            _pendingBrightness.Clear();
+
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                BoWeiDirectService.SetBrightness(percent);
-            }
-            else
+                if (_disposed) return;
+                for (int i = 0; i < batch.Count; i++)
+                {
+                    ApplyBrightnessToHardware(batch[i].Key, batch[i].Value);
+                }
+            });
+        }
+
+        private void ApplyBrightnessToHardware(string screenKey, int percent)
+        {
+            try
             {
                 ILcdDriver driver = _engine.GetDriver(screenKey);
-                if (driver != null)
-                {
-                    try { driver.SetBrightness(percent); } catch { }
-                }
+                if (driver != null) driver.SetBrightness(percent);
             }
-            _settings.SetBrightness(screenKey, percent);
-            ScheduleAutoSave();
+            catch { }
         }
 
         private void OnRecentFileAdded(string path)
         {
             _settings.AddRecentLocalFile(path);
-            ScheduleAutoSave();
+            ScheduleAutoSave(profileDirty: false, settingsDirty: true);
         }
 
         private void OnBindWinUsb(string screenKey)
         {
             ScreenViewModel vm;
             if (!_screenMap.TryGetValue(screenKey, out vm) || string.IsNullOrEmpty(vm.HardwareId)) return;
-            string msg;
-            bool ok = Drivers.Common.WinUsbBinder.TryBindWinUsb(vm.HardwareId, out msg);
-            MessageBox.Show(msg, "LcdFusion", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
-            RefreshStatus();
+            string hwId = vm.HardwareId;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string msg;
+                bool ok = Drivers.Common.WinUsbBinder.TryBindWinUsb(hwId, out msg);
+                if (_disposed || Dispatcher.HasShutdownStarted) return;
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (_disposed) return;
+                        ShowOwnedMessageBox(msg, "LcdFusion", ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+                        RefreshStatus();
+                    }));
+                }
+                catch { }
+            });
         }
 
         private void OnReleaseVendorSoftware()
@@ -719,7 +882,15 @@ namespace LcdFusion
             ThreadPool.QueueUserWorkItem(delegate
             {
                 VendorService.StopConflictingSoftware();
-                Dispatcher.BeginInvoke(new Action(RefreshStatus));
+                if (_disposed || Dispatcher.HasShutdownStarted) return;
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (!_disposed) RefreshStatus();
+                    }));
+                }
+                catch { }
             });
         }
 
@@ -753,39 +924,54 @@ namespace LcdFusion
 
         private async void OnMainWindowLoaded(object sender, RoutedEventArgs e)
         {
-            if (_pawnIoCheckedOnStartup) return;
-            _pawnIoCheckedOnStartup = true;
-            if (_settings.PawnIoPromptDismissed) return;
-            if (PawnIoInstallerService.IsInstalled()) return;
-
-            await System.Threading.Tasks.Task.Delay(600);
-            if (Dispatcher.HasShutdownStarted || !IsVisible || WindowState == WindowState.Minimized) return;
-            if (PawnIoInstallerService.IsInstalled()) return;
-
-            MessageBoxResult res = MessageBox.Show(
-                this,
-                Loc.T("pawnio.prompt"),
-                "LCD Fusion",
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Information);
-
-            if (res == MessageBoxResult.Yes)
+            try
             {
-                await RunPawnIoInstallAsync();
+                if (_pawnIoCheckedOnStartup) return;
+                _pawnIoCheckedOnStartup = true;
+                if (_settings.PawnIoPromptDismissed) return;
+                if (PawnIoInstallerService.IsInstalled()) return;
+
+                await Task.Delay(600);
+                if (_disposed || Dispatcher.HasShutdownStarted || !IsVisible || WindowState == WindowState.Minimized) return;
+                if (PawnIoInstallerService.IsInstalled()) return;
+
+                MessageBoxResult res = MessageBox.Show(
+                    this,
+                    Loc.T("pawnio.prompt"),
+                    "LCD Fusion",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Information);
+
+                if (_disposed) return;
+                if (res == MessageBoxResult.Yes)
+                {
+                    await RunPawnIoInstallAsync();
+                }
+                else
+                {
+                    _settings.PawnIoPromptDismissed = true;
+                    ScheduleAutoSave(profileDirty: false, settingsDirty: true);
+                }
             }
-            else
+            catch (Exception ex)
             {
-                _settings.PawnIoPromptDismissed = true;
-                ScheduleAutoSave();
+                AppLogger.Error("UI", "OnMainWindowLoaded failed", ex);
             }
         }
 
         private async void OnInstallPawnIoRequested()
         {
-            await RunPawnIoInstallAsync();
+            try
+            {
+                await RunPawnIoInstallAsync();
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("UI", "OnInstallPawnIoRequested failed", ex);
+            }
         }
 
-        private async System.Threading.Tasks.Task RunPawnIoInstallAsync()
+        private async Task RunPawnIoInstallAsync()
         {
             if (PawnIoInstallerService.IsInstalling) return;
 
@@ -793,41 +979,66 @@ namespace LcdFusion
             if (_settingsWindow != null) _settingsDrawer.Bind(BuildSettingsSnapshot());
 
             PawnIoInstallResult result = await task;
-            if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+            if (_disposed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
 
             if (_settingsWindow != null) _settingsDrawer.Bind(BuildSettingsSnapshot());
 
-            Window owner = (_settingsWindow != null && _settingsWindow.IsVisible) ? _settingsWindow : this;
             if (result.Success)
             {
                 _settings.PawnIoPromptDismissed = false;
-                ScheduleAutoSave();
+                ScheduleAutoSave(profileDirty: false, settingsDirty: true);
                 string msg = result.RebootRequired ? Loc.T("pawnio.reboot") : Loc.T("pawnio.ok");
-                MessageBox.Show(owner, msg, "LCD Fusion", MessageBoxButton.OK, MessageBoxImage.Information);
+                ShowOwnedMessageBox(msg, "LCD Fusion", MessageBoxImage.Information);
             }
             else
             {
                 string msg = Loc.T("pawnio.fail", result.ErrorMessage);
-                MessageBox.Show(owner, msg, "LCD Fusion", MessageBoxButton.OK, MessageBoxImage.Warning);
+                ShowOwnedMessageBox(msg, "LCD Fusion", MessageBoxImage.Warning);
             }
+        }
+
+        private void ShowOwnedMessageBox(string message, string title, MessageBoxImage icon)
+        {
+            Window owner = (_settingsWindow != null && _settingsWindow.IsVisible)
+                ? _settingsWindow
+                : (IsVisible ? this : null);
+            if (owner != null)
+                MessageBox.Show(owner, message, title, MessageBoxButton.OK, icon);
+            else
+                MessageBox.Show(message, title, MessageBoxButton.OK, icon);
         }
 
         private void OnAutoStartToggled(bool enable)
         {
-            bool ok = enable ? AutoStartService.Enable() : AutoStartService.Disable();
-            _autoStart = ok ? enable : AutoStartService.IsEnabled();
-            if (_settingsWindow != null) _settingsDrawer.Bind(BuildSettingsSnapshot());
+            _autoStart = enable;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool ok = enable ? AutoStartService.Enable() : AutoStartService.Disable();
+                bool actual = ok ? enable : AutoStartService.IsEnabled();
+                if (_disposed || Dispatcher.HasShutdownStarted) return;
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (_disposed) return;
+                        _autoStart = actual;
+                        if (_settingsWindow != null) _settingsDrawer.Bind(BuildSettingsSnapshot());
+                    }));
+                }
+                catch { }
+            });
         }
 
         private void OnLanguageSelected(string code)
         {
             _settings.Lang = code;
             Loc.Set(code);
-            ScheduleAutoSave();
+            ScheduleAutoSave(profileDirty: false, settingsDirty: true);
         }
 
         private void OnLanguageChanged()
         {
+            _lastSnapshotUiSig = "";
             UiIcons.ApplyFastTooltip(_settingsBtn, Loc.T("tip.settings"));
             _overviewStage.SetScreens(_screens, _hasInitialScan, _lastMythRunning || _lastTrccRunning);
             if (!string.IsNullOrEmpty(_editingScreenKey))
@@ -848,14 +1059,14 @@ namespace LcdFusion
             _screenOffBehavior = mode;
             _settings.ScreenOffBehavior = ContentEngine.ScreenOffBehaviorToSetting(mode);
             _engine.SetScreenOffBehavior(mode);
-            ScheduleAutoSave();
+            ScheduleAutoSave(profileDirty: false, settingsDirty: true);
         }
 
         private void OnGpuSelected(string gpuKey)
         {
             _settings.WallpaperGpu = GpuCatalog.NormalizeKey(gpuKey);
             _engine.SetWallpaperGpu(_settings.WallpaperGpu, _availableGpus);
-            ScheduleAutoSave();
+            ScheduleAutoSave(profileDirty: false, settingsDirty: true);
         }
 
         private void OnMaxFpsChanged(int fps)
@@ -863,7 +1074,7 @@ namespace LcdFusion
             _wallpaperMaxFps = ContentEngine.NormalizeWallpaperMaxFps(fps);
             _settings.WallpaperMaxFps = _wallpaperMaxFps;
             _engine.SetWallpaperPerformance(_wallpaperMaxFps, _wallpaperRenderScale);
-            ScheduleAutoSave();
+            ScheduleAutoSave(profileDirty: false, settingsDirty: true);
         }
 
         private void OnRenderScaleChanged(int scalePct)
@@ -871,7 +1082,7 @@ namespace LcdFusion
             _wallpaperRenderScale = ContentEngine.NormalizeWallpaperRenderScale(scalePct);
             _settings.WallpaperRenderScale = _wallpaperRenderScale;
             _engine.SetWallpaperPerformance(_wallpaperMaxFps, _wallpaperRenderScale);
-            ScheduleAutoSave();
+            ScheduleAutoSave(profileDirty: false, settingsDirty: true);
         }
 
         private void OnWallpaperPathsChanged(string rendererPath, string assetsDir)
@@ -879,63 +1090,190 @@ namespace LcdFusion
             _settings.WallpaperRendererPath = rendererPath ?? "";
             _settings.WallpaperAssetsDir = assetsDir ?? "";
             _engine.ConfigureWallpaper(_settings.WallpaperRendererPath, _settings.WallpaperAssetsDir);
-            ScheduleAutoSave();
+            ScheduleAutoSave(profileDirty: false, settingsDirty: true);
         }
 
         private void OnValkyriePanelChanged(string panelMode)
         {
-            _settings.ValkyriePanel = string.IsNullOrWhiteSpace(panelMode) ? "auto" : panelMode;
-            ValkyrieDirectService.ConfigurePanel(_settings.ValkyriePanel, _settings.LastDetectedValkyriePanel ?? "");
-            _engine.InvalidateScreen(ScreenId.Valkyrie);
-            ScheduleAutoSave();
+            string mode = string.IsNullOrWhiteSpace(panelMode) ? "auto" : panelMode;
+            _settings.ValkyriePanel = mode;
+            if (string.Equals(mode, "auto", StringComparison.OrdinalIgnoreCase))
+                _valkProbedThisSession = false;
+
+            string fallback = _settings.LastDetectedValkyriePanel ?? "";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                if (_disposed) return;
+                try
+                {
+                    IPanelConfigurableDriver valkPanel = _engine.GetDriver(ScreenKeys.Valkyrie).AsCapability<IPanelConfigurableDriver>();
+                    if (valkPanel != null)
+                        valkPanel.ConfigurePanel(mode, fallback);
+                }
+                catch { }
+                if (!_disposed)
+                    _engine.InvalidateScreen(ScreenKeys.Valkyrie);
+            });
+            ScheduleAutoSave(profileDirty: false, settingsDirty: true);
         }
 
-        private void ScheduleAutoSave()
+        private void ScheduleAutoSave(bool profileDirty = true, bool settingsDirty = true)
         {
+            if (profileDirty) _profileDirty = true;
+            if (settingsDirty) _settingsDirty = true;
             _autoSaveTimer.Stop();
             _autoSaveTimer.Start();
         }
 
-        private void FlushAutoSave()
+        private void FlushAutoSaveAsync()
         {
-            try
-            {
-                bool tv = _engine.GetTarget(ScreenKeys.Valkyrie);
-                bool tb = _engine.GetTarget(ScreenKeys.BoWei);
-                bool tt = _engine.GetTarget(ScreenKeys.Thermalright);
-                ProfileService.SaveLast(_engine.Capture(tv, tb, tt, ScreenId.Valkyrie));
-            }
-            catch { }
+            ProfileData profileSnap = null;
+            AppSettings settingsSnap = null;
 
-            try
+            if (_profileDirty && _startupProfileLoaded)
             {
-                _settings.Lang = Loc.Lang;
-                ProfileService.SaveSettings(_settings);
+                _profileDirty = false;
+                try
+                {
+                    bool tv = _engine.GetTarget(ScreenKeys.Valkyrie);
+                    bool tb = _engine.GetTarget(ScreenKeys.BoWei);
+                    bool tt = _engine.GetTarget(ScreenKeys.Thermalright);
+                    profileSnap = _engine.Capture(tv, tb, tt, ScreenId.Valkyrie);
+                }
+                catch { }
             }
-            catch { }
+
+            if (_settingsDirty)
+            {
+                _settingsDirty = false;
+                _settings.Lang = Loc.Lang;
+                settingsSnap = _settings.DeepCloneForSave();
+            }
+
+            if (profileSnap == null && settingsSnap == null) return;
+
+            bool startWorker = false;
+            lock (_saveQueueLock)
+            {
+                if (profileSnap != null) _queuedProfileSave = profileSnap;
+                if (settingsSnap != null) _queuedSettingsSave = settingsSnap;
+                if (!_saveWorkerRunning)
+                {
+                    _saveWorkerRunning = true;
+                    startWorker = true;
+                }
+            }
+
+            if (startWorker)
+            {
+                Task.Run(RunSerializedSaveWorker);
+            }
+        }
+
+        private void RunSerializedSaveWorker()
+        {
+            while (true)
+            {
+                ProfileData p;
+                AppSettings s;
+                lock (_saveQueueLock)
+                {
+                    p = _queuedProfileSave;
+                    s = _queuedSettingsSave;
+                    _queuedProfileSave = null;
+                    _queuedSettingsSave = null;
+                    if (p == null && s == null)
+                    {
+                        _saveWorkerRunning = false;
+                        return;
+                    }
+                }
+
+                lock (_saveIoLock)
+                {
+                    if (p != null) { try { ProfileService.SaveLast(p); } catch { } }
+                    if (s != null) { try { ProfileService.SaveSettings(s); } catch { } }
+                }
+            }
+        }
+
+        private void FlushAutoSaveSync()
+        {
+            ProfileData profileSnap = null;
+            if (_startupProfileLoaded)
+            {
+                try
+                {
+                    bool tv = _engine.GetTarget(ScreenKeys.Valkyrie);
+                    bool tb = _engine.GetTarget(ScreenKeys.BoWei);
+                    bool tt = _engine.GetTarget(ScreenKeys.Thermalright);
+                    profileSnap = _engine.Capture(tv, tb, tt, ScreenId.Valkyrie);
+                }
+                catch { }
+            }
+            _settings.Lang = Loc.Lang;
+            AppSettings settingsSnap = _settings.DeepCloneForSave();
+            _profileDirty = false;
+            _settingsDirty = false;
+
+            // Drop any stale queued snapshots and write latest synchronously under _saveIoLock.
+            lock (_saveQueueLock)
+            {
+                _queuedProfileSave = null;
+                _queuedSettingsSave = null;
+            }
+            lock (_saveIoLock)
+            {
+                if (profileSnap != null) { try { ProfileService.SaveLast(profileSnap); } catch { } }
+                try { ProfileService.SaveSettings(settingsSnap); } catch { }
+            }
         }
 
         // ---- Background Device Discovery & Preview Sync -----------------------------
 
         private void RefreshStatus()
         {
-            if (_refreshing) return;
+            if (_refreshing || _disposed) return;
             _refreshing = true;
             _lastStatusRefreshMs = _uiClock.ElapsedMilliseconds;
+            AppSettings settingsSnap = _settings.DeepCloneForSave();
 
             ThreadPool.QueueUserWorkItem(delegate
             {
                 DeviceSnapshot snap = null;
                 bool myth = false, trcc = false;
+                string detectedValkPanel = null;
                 try
                 {
                     snap = DeviceService.Read();
                     myth = VendorService.IsMythCoolRunning(true);
                     trcc = VendorService.IsTrccRunning(true);
-                    if (snap != null && snap.Valkyrie.IsHealthy && !myth && !_valkProbedThisSession && ValkyrieDirectService.IsAutoMode)
+
+                    // Sync all drivers OFF the UI thread so creation/configuration/teardown never stalls WPF.
+                    if (snap != null && !_disposed)
                     {
-                        ValkyrieDirectService.TryProbePanel();
-                        _valkProbedThisSession = true;
+                        _engine.SyncScreens(snap, settingsSnap);
+                    }
+
+                    if (snap != null && snap.Valkyrie.IsHealthy && !myth && !_valkProbedThisSession)
+                    {
+                        IPanelConfigurableDriver valkPanel = _engine.GetDriver(ScreenKeys.Valkyrie).AsCapability<IPanelConfigurableDriver>();
+                        if (valkPanel != null && valkPanel.IsAutoMode)
+                        {
+                            try
+                            {
+                                if (valkPanel.TryProbePanel())
+                                {
+                                    detectedValkPanel = valkPanel.CurrentPanelKey;
+                                    _valkProbedThisSession = true;
+                                }
+                                else if (!string.IsNullOrEmpty(valkPanel.DetectedSerial))
+                                {
+                                    _valkProbedThisSession = true;
+                                }
+                            }
+                            catch { }
+                        }
                     }
                     else if (snap != null && !snap.Valkyrie.Present)
                     {
@@ -944,15 +1282,31 @@ namespace LcdFusion
                 }
                 catch { }
 
-                Dispatcher.BeginInvoke(new Action(delegate
+                if (_disposed || Dispatcher.HasShutdownStarted)
                 {
                     _refreshing = false;
-                    _hasInitialScan = true;
-                    _snapshot = snap;
-                    _lastMythRunning = myth;
-                    _lastTrccRunning = trcc;
-                    if (snap != null) ApplyDeviceSnapshot(snap, myth, trcc);
-                }));
+                    return;
+                }
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        _refreshing = false;
+                        if (_disposed) return;
+                        _hasInitialScan = true;
+                        _snapshot = snap;
+                        _lastMythRunning = myth;
+                        _lastTrccRunning = trcc;
+                        if (!string.IsNullOrEmpty(detectedValkPanel) &&
+                            !string.Equals(_settings.LastDetectedValkyriePanel, detectedValkPanel, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _settings.LastDetectedValkyriePanel = detectedValkPanel;
+                            ScheduleAutoSave(profileDirty: false, settingsDirty: true);
+                        }
+                        if (snap != null) ApplyDeviceSnapshot(snap, myth, trcc);
+                    }));
+                }
+                catch { _refreshing = false; }
             });
         }
 
@@ -964,16 +1318,30 @@ namespace LcdFusion
                 _engine.SetTargets(snap.Valkyrie.Present, snap.BoWei.Present, snap.Thermalright.Present);
             }
 
-            _engine.SyncDynamicScreens(snap, _settings);
-
             var detected = snap.GetDetected();
             var nextList = new List<ScreenViewModel>(detected.Count);
             var nextMap = new Dictionary<string, ScreenViewModel>(StringComparer.OrdinalIgnoreCase);
+            var sigBuilder = new StringBuilder(256);
+            sigBuilder.Append(_hasInitialScan ? '1' : '0')
+                      .Append(mythRunning ? '1' : '0')
+                      .Append(trccRunning ? '1' : '0')
+                      .Append('|');
 
+            var activePanelDrivers = new HashSet<IDynamicPanelDriver>();
             for (int i = 0; i < detected.Count; i++)
             {
                 DeviceInfo dev = detected[i];
                 ILcdDriver driver = _engine.GetDriver(dev.ScreenKey);
+
+                // Subscribe uniformly to dynamic panel dimension changes across all drivers
+                // (Valkyrie, BoWei, Thermalright Trofeo, BeadaPanel, Hongtai, TuringRevC).
+                var dynPanel = driver as IDynamicPanelDriver;
+                if (dynPanel != null)
+                {
+                    activePanelDrivers.Add(dynPanel);
+                    if (_panelDriverSubs.Add(dynPanel))
+                        dynPanel.PanelChanged += OnHardwarePanelChanged;
+                }
 
                 ScreenViewModel vm;
                 if (!_screenMap.TryGetValue(dev.ScreenKey, out vm))
@@ -988,21 +1356,47 @@ namespace LcdFusion
                 vm.CanvasHeight = ch;
                 vm.IsPoweredOn = _engine.GetTarget(dev.ScreenKey);
                 vm.Rotation = _engine.EffectiveRotation(dev.ScreenKey);
-                vm.RoundMask = _engine.Scene(dev.ScreenKey).RoundMask;
+                vm.RoundMask = _engine.GetSceneSnapshot(dev.ScreenKey).RoundMask;
                 vm.SupportsBrightness = ScreenViewModel.ComputeSupportsBrightness(dev.ScreenKey, driver);
-                vm.Brightness = string.Equals(dev.ScreenKey, ScreenKeys.BoWei, StringComparison.OrdinalIgnoreCase)
-                    ? BoWeiDirectService.Brightness
-                    : (driver != null ? driver.Brightness : _settings.GetBrightness(dev.ScreenKey));
+                vm.Brightness = driver != null ? driver.Brightness : _settings.GetBrightness(dev.ScreenKey);
                 vm.NeedsWinUsbBind = dev.NeedsWinUsbBind;
                 vm.IsLegacy = !dev.IsDynamic;
                 vm.IsValkyrie = string.Equals(dev.ScreenKey, ScreenKeys.Valkyrie, StringComparison.OrdinalIgnoreCase);
 
                 vm.VendorConflictText = "";
-                if (vm.IsValkyrie && mythRunning) vm.VendorConflictText = "Myth.Cool";
-                else if (string.Equals(dev.ScreenKey, ScreenKeys.Thermalright, StringComparison.OrdinalIgnoreCase) && trccRunning) vm.VendorConflictText = "TRCC";
+                if ((vm.IsValkyrie || string.Equals(dev.ScreenKey, ScreenKeys.BoWei, StringComparison.OrdinalIgnoreCase)) && mythRunning)
+                    vm.VendorConflictText = "Myth.Cool";
+                else if (string.Equals(dev.ScreenKey, ScreenKeys.Thermalright, StringComparison.OrdinalIgnoreCase) && trccRunning)
+                    vm.VendorConflictText = "TRCC";
+
+                sigBuilder.Append(vm.ScreenKey).Append(':')
+                          .Append(vm.ShortName).Append(':')
+                          .Append(vm.CanvasWidth).Append('x').Append(vm.CanvasHeight).Append(':')
+                          .Append(vm.IsPoweredOn ? '1' : '0')
+                          .Append(vm.Rotation).Append(':')
+                          .Append(vm.RoundMask ? '1' : '0')
+                          .Append(vm.SupportsBrightness ? '1' : '0')
+                          .Append(vm.Brightness).Append(':')
+                          .Append(vm.NeedsWinUsbBind ? '1' : '0')
+                          .Append(vm.VendorConflictText).Append(';');
 
                 nextList.Add(vm);
                 nextMap[dev.ScreenKey] = vm;
+            }
+
+            // Prune subscriptions for unplugged/disposed drivers so hot-plug cycles never leak references.
+            if (_panelDriverSubs.Count > activePanelDrivers.Count)
+            {
+                var stale = new List<IDynamicPanelDriver>();
+                foreach (IDynamicPanelDriver sub in _panelDriverSubs)
+                {
+                    if (!activePanelDrivers.Contains(sub)) stale.Add(sub);
+                }
+                for (int i = 0; i < stale.Count; i++)
+                {
+                    try { stale[i].PanelChanged -= OnHardwarePanelChanged; } catch { }
+                    _panelDriverSubs.Remove(stale[i]);
+                }
             }
 
             _screens.Clear();
@@ -1017,10 +1411,15 @@ namespace LcdFusion
                 ExitEditMode();
             }
 
-            _overviewStage.SetScreens(_screens, _hasInitialScan, mythRunning || trccRunning);
-            if (!string.IsNullOrEmpty(_editingScreenKey))
+            string nextSig = sigBuilder.ToString();
+            if (!string.Equals(nextSig, _lastSnapshotUiSig, StringComparison.Ordinal))
             {
-                _focusStage.Refresh();
+                _lastSnapshotUiSig = nextSig;
+                _overviewStage.SetScreens(_screens, _hasInitialScan, mythRunning || trccRunning);
+                if (!string.IsNullOrEmpty(_editingScreenKey))
+                {
+                    _focusStage.Refresh();
+                }
             }
 
             SyncEnginePreviewTargets();
@@ -1047,40 +1446,67 @@ namespace LcdFusion
 
         private void OnHardwarePanelChanged()
         {
-            Dispatcher.BeginInvoke(new Action(delegate
+            if (_disposed || Dispatcher.HasShutdownStarted) return;
+            try
             {
-                if (ValkyrieDirectService.IsAutoMode)
+                Dispatcher.BeginInvoke(new Action(delegate
                 {
-                    _settings.LastDetectedValkyriePanel = ValkyrieDirectService.CurrentPanelKey;
-                    ScheduleAutoSave();
-                }
-                _engine.InvalidateScreen(ScreenId.Valkyrie);
-                _engine.InvalidateScreen(ScreenId.BoWei);
-                if (_snapshot != null) ApplyDeviceSnapshot(_snapshot, _lastMythRunning, _lastTrccRunning);
-            }));
+                    if (_disposed) return;
+                    IPanelConfigurableDriver valkPanel = _engine.GetDriver(ScreenKeys.Valkyrie).AsCapability<IPanelConfigurableDriver>();
+                    if (valkPanel != null && valkPanel.IsAutoMode && !string.IsNullOrEmpty(valkPanel.CurrentPanelKey))
+                    {
+                        if (!string.Equals(_settings.LastDetectedValkyriePanel, valkPanel.CurrentPanelKey, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _settings.LastDetectedValkyriePanel = valkPanel.CurrentPanelKey;
+                            ScheduleAutoSave(profileDirty: false, settingsDirty: true);
+                        }
+                    }
+                    _lastSnapshotUiSig = "";
+                    _engine.InvalidateAllScreens();
+                    if (_snapshot != null) ApplyDeviceSnapshot(_snapshot, _lastMythRunning, _lastTrccRunning);
+                }));
+            }
+            catch { }
         }
 
-        private void OnRenderingTick(object sender, EventArgs e)
+        private void OnEnginePreviewFrameReady(string screenKey)
         {
-            if (_windowOccluded || !IsVisible || WindowState == WindowState.Minimized) return;
+            if (_disposed || !_previewActive) return;
+            SchedulePreviewPump();
+        }
+
+        private void SchedulePreviewPump()
+        {
+            if (_disposed || !_previewActive || Dispatcher.HasShutdownStarted) return;
+            if (Interlocked.CompareExchange(ref _previewDispatchPending, 1, 0) != 0) return;
+            try
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(PumpPreviewFrames));
+            }
+            catch
+            {
+                Volatile.Write(ref _previewDispatchPending, 0);
+            }
+        }
+
+        private void PumpPreviewFrames()
+        {
+            Volatile.Write(ref _previewDispatchPending, 0);
+            if (_disposed || !_previewActive || _windowOccluded || !IsVisible || WindowState == WindowState.Minimized)
+                return;
             if (!string.IsNullOrEmpty(_editingScreenKey))
                 _focusStage.UpdatePreviewFrame(_engine);
             else
                 _overviewStage.UpdatePreviewFrames(_engine);
         }
 
-        private void SetRenderingHooked(bool hooked)
-        {
-            if (_renderingHooked == hooked) return;
-            _renderingHooked = hooked;
-            if (hooked) CompositionTarget.Rendering += OnRenderingTick;
-            else CompositionTarget.Rendering -= OnRenderingTick;
-        }
-
         private void SetPreviewRendering(bool active)
         {
+            bool wasActive = _previewActive;
+            _previewActive = active;
             _engine.SetPreviewEnabled(active);
-            SetRenderingHooked(active);
+            if (active && !wasActive)
+                SchedulePreviewPump();
         }
 
         private void OnWindowVisibilityOrFocusChanged(bool becameActive)
@@ -1122,7 +1548,17 @@ namespace LcdFusion
 
         private void SetupTray()
         {
-            try { _trayIcon = System.Drawing.Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location); }
+            try
+            {
+                string exePath = Environment.ProcessPath;
+                if (string.IsNullOrEmpty(exePath))
+                {
+                    using (Process proc = Process.GetCurrentProcess())
+                        exePath = proc.MainModule != null ? proc.MainModule.FileName : null;
+                }
+                if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+                    _trayIcon = System.Drawing.Icon.ExtractAssociatedIcon(exePath);
+            }
             catch { _trayIcon = null; }
 
             _tray = new System.Windows.Forms.NotifyIcon { Text = "LcdFusion", Visible = false };
@@ -1134,9 +1570,9 @@ namespace LcdFusion
 
         private void OnTrayMouseUp(object sender, System.Windows.Forms.MouseEventArgs e)
         {
-            if (e.Button != System.Windows.Forms.MouseButtons.Right) return;
+            if (_disposed || e.Button != System.Windows.Forms.MouseButtons.Right) return;
             if (Dispatcher.CheckAccess()) ShowTrayMenu();
-            else Dispatcher.BeginInvoke(new Action(ShowTrayMenu));
+            else Dispatcher.BeginInvoke(new Action(delegate { if (!_disposed) ShowTrayMenu(); }));
         }
 
         private void ShowTrayMenu()
@@ -1194,6 +1630,7 @@ namespace LcdFusion
 
         private void RestoreFromTray()
         {
+            if (_disposed) return;
             CloseTrayMenu();
             if (_tray != null) _tray.Visible = false;
             Show();
@@ -1238,7 +1675,8 @@ namespace LcdFusion
                 FontFamily = new FontFamily("Segoe UI"),
                 Icon = BuildWindowIcon()
             };
-            dlg.Resources.MergedDictionaries.Add(Theme.Build());
+            if (Application.Current == null || Application.Current.Resources.MergedDictionaries.Count == 0)
+                dlg.Resources.MergedDictionaries.Add(Theme.Shared);
             dlg.SetResourceReference(BackgroundProperty, "Bg");
             dlg.SetResourceReference(ForegroundProperty, "Text");
             Theme.ApplyDarkTitleBar(dlg);
@@ -1386,9 +1824,16 @@ namespace LcdFusion
 
         private IntPtr WndProcHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
+            if (Program.ShowMainWindowMessage != 0 && msg == Program.ShowMainWindowMessage)
+            {
+                RestoreFromTray();
+                handled = true;
+                return IntPtr.Zero;
+            }
+
             if (msg == WM_POWERBROADCAST)
             {
-                int wp = wParam.ToInt32();
+                int wp = unchecked((int)wParam.ToInt64());
                 if (wp == PBT_POWERSETTINGCHANGE && lParam != IntPtr.Zero)
                 {
                     try
@@ -1465,14 +1910,28 @@ namespace LcdFusion
 
         protected override void OnClosed(EventArgs e)
         {
+            _disposed = true;
+            _previewActive = false;
+            _engine.PreviewFrameReady -= OnEnginePreviewFrameReady;
+
             if (_editDrawer != null)
             {
                 _editDrawer.FlushPendingWpeProps();
                 _editDrawer.CancelPendingThumbDecodes();
             }
             _autoSaveTimer.Stop();
+            _brightnessTimer.Stop();
             _statusTimer.Stop();
-            FlushAutoSave();
+
+            // Flush any pending brightness writes before teardown.
+            if (_pendingBrightness.Count > 0)
+            {
+                foreach (KeyValuePair<string, int> kv in _pendingBrightness)
+                    ApplyBrightnessToHardware(kv.Key, kv.Value);
+                _pendingBrightness.Clear();
+            }
+
+            FlushAutoSaveSync();
 
             if (_displayPowerNotifyHandle != IntPtr.Zero)
             {
@@ -1488,13 +1947,15 @@ namespace LcdFusion
             if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
             if (_trayIcon != null) { _trayIcon.Dispose(); _trayIcon = null; }
 
-            ValkyrieDirectService.PanelChanged -= OnHardwarePanelChanged;
-            BoWeiDirectService.PanelChanged -= OnHardwarePanelChanged;
+            foreach (IDynamicPanelDriver sub in _panelDriverSubs)
+            {
+                try { sub.PanelChanged -= OnHardwarePanelChanged; } catch { }
+            }
+            _panelDriverSubs.Clear();
             Loc.Changed -= OnLanguageChanged;
             try { SystemEvents.SessionSwitch -= OnSessionSwitch; } catch { }
 
             AppLogger.Info("Shutdown", "MainWindow OnClosed");
-            SetRenderingHooked(false);
             _engine.Shutdown();
             SensorService.Close();
             UsbDevice.Exit();

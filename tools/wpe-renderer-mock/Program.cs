@@ -4,12 +4,13 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
-using System.Web.Script.Serialization;
 
 namespace WpeRendererMock
 {
@@ -36,7 +37,11 @@ namespace WpeRendererMock
     internal static class Program
     {
         private static readonly object StateLock = new object();
-        private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+        private static readonly JsonDocumentOptions ProjectJsonOptions = new JsonDocumentOptions
+        {
+            CommentHandling = JsonCommentHandling.Skip,
+            AllowTrailingCommas = true
+        };
         private static readonly StreamWriter Stdout = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
 
         private static volatile bool _running = true;
@@ -50,7 +55,6 @@ namespace WpeRendererMock
         private static ulong _frameSeq;
         private static uint _activeSlot;
 
-        private static string _title = "Wallpaper";
         private static string _type = "scene";
         private static Bitmap _previewImage;
         private static Bitmap _canvas;
@@ -89,11 +93,10 @@ namespace WpeRendererMock
 
         private static void HandleCommand(string line)
         {
-            Dictionary<string, object> obj;
+            JsonDocument doc;
             try
             {
-                obj = Json.DeserializeObject(line) as Dictionary<string, object>;
-                if (obj == null) return;
+                doc = JsonDocument.Parse(line);
             }
             catch (Exception ex)
             {
@@ -101,28 +104,37 @@ namespace WpeRendererMock
                 return;
             }
 
-            string cmd = ReadString(obj, "cmd");
-            switch (cmd)
+            using (doc)
             {
-                case "load":
-                    HandleLoad(obj);
-                    break;
-                case "resize":
-                    HandleResize(obj);
-                    break;
-                case "pause":
-                    HandlePause(obj);
-                    break;
-                case "props":
-                    // Accepted for IPC parity with the real C++ renderer.
-                    break;
-                case "quit":
-                    _running = false;
-                    break;
+                JsonElement obj = doc.RootElement;
+                if (obj.ValueKind != JsonValueKind.Object) return;
+
+                string cmd = ReadString(obj, "cmd");
+                switch (cmd)
+                {
+                    case "load":
+                        HandleLoad(obj);
+                        break;
+                    case "resize":
+                        HandleResize(obj);
+                        break;
+                    case "pause":
+                        HandlePause(obj);
+                        break;
+                    case "props":
+                        // Accepted for IPC parity with the real C++ renderer.
+                        break;
+                    case "sensors":
+                        // Accepted for IPC parity with the real C++ renderer.
+                        break;
+                    case "quit":
+                        _running = false;
+                        break;
+                }
             }
         }
 
-        private static void HandleLoad(Dictionary<string, object> obj)
+        private static void HandleLoad(JsonElement obj)
         {
             string dir = ReadString(obj, "dir");
             string shm = ReadString(obj, "shm");
@@ -136,7 +148,6 @@ namespace WpeRendererMock
                 return;
             }
 
-            string title = Path.GetFileName(dir.TrimEnd('\\', '/')) ?? "Wallpaper";
             string type = "scene";
             string previewPath = "";
 
@@ -145,18 +156,19 @@ namespace WpeRendererMock
             {
                 try
                 {
-                    var proj = Json.DeserializeObject(File.ReadAllText(projectJson)) as Dictionary<string, object>;
-                    if (proj != null)
+                    using (JsonDocument projDoc = JsonDocument.Parse(File.ReadAllText(projectJson), ProjectJsonOptions))
                     {
-                        string t = ReadString(proj, "title");
-                        string tp = ReadString(proj, "type");
-                        string pv = ReadString(proj, "preview");
-                        if (!string.IsNullOrWhiteSpace(t)) title = t.Trim();
-                        if (!string.IsNullOrWhiteSpace(tp)) type = tp.Trim().ToLowerInvariant();
-                        if (!string.IsNullOrWhiteSpace(pv))
+                        JsonElement proj = projDoc.RootElement;
+                        if (proj.ValueKind == JsonValueKind.Object)
                         {
-                            string candidate = Path.Combine(dir, pv.Replace('/', '\\'));
-                            if (File.Exists(candidate)) previewPath = candidate;
+                            string tp = ReadString(proj, "type");
+                            string pv = ReadString(proj, "preview");
+                            if (!string.IsNullOrWhiteSpace(tp)) type = tp.Trim().ToLowerInvariant();
+                            if (!string.IsNullOrWhiteSpace(pv))
+                            {
+                                string candidate = Path.Combine(dir, pv.Replace('/', '\\'));
+                                if (File.Exists(candidate)) previewPath = candidate;
+                            }
                         }
                     }
                 }
@@ -187,7 +199,6 @@ namespace WpeRendererMock
 
             lock (StateLock)
             {
-                _title = title;
                 _type = type;
                 if (_previewImage != null) { try { _previewImage.Dispose(); } catch { } }
                 _previewImage = previewBmp;
@@ -195,7 +206,7 @@ namespace WpeRendererMock
             }
         }
 
-        private static void HandleResize(Dictionary<string, object> obj)
+        private static void HandleResize(JsonElement obj)
         {
             string shm = ReadString(obj, "shm");
             int width = ClampDim(ReadInt(obj, "width", _width > 0 ? _width : 480));
@@ -208,7 +219,7 @@ namespace WpeRendererMock
             }
         }
 
-        private static void HandlePause(Dictionary<string, object> obj)
+        private static void HandlePause(JsonElement obj)
         {
             bool value = ReadBool(obj, "value", false);
             _paused = value;
@@ -444,7 +455,7 @@ namespace WpeRendererMock
             {
                 lock (Stdout)
                 {
-                    Stdout.WriteLine(Json.Serialize(payload));
+                    Stdout.WriteLine(JsonSerializer.Serialize(payload));
                 }
             }
             catch { }
@@ -460,24 +471,56 @@ namespace WpeRendererMock
             });
         }
 
-        private static string ReadString(Dictionary<string, object> d, string key)
+        private static string ReadString(JsonElement obj, string key)
         {
-            object v;
-            return d.TryGetValue(key, out v) && v != null ? Convert.ToString(v) : "";
+            JsonElement v;
+            if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(key, out v)) return "";
+            switch (v.ValueKind)
+            {
+                case JsonValueKind.String: return v.GetString() ?? "";
+                case JsonValueKind.Number: return v.GetRawText();
+                case JsonValueKind.True: return "true";
+                case JsonValueKind.False: return "false";
+                default: return "";
+            }
         }
 
-        private static int ReadInt(Dictionary<string, object> d, string key, int fallback)
+        private static int ReadInt(JsonElement obj, string key, int fallback)
         {
-            object v;
-            if (!d.TryGetValue(key, out v) || v == null) return fallback;
-            try { return Convert.ToInt32(v); } catch { return fallback; }
+            JsonElement v;
+            if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(key, out v)) return fallback;
+            if (v.ValueKind == JsonValueKind.Number)
+            {
+                int iv;
+                if (v.TryGetInt32(out iv)) return iv;
+                double dv;
+                if (v.TryGetDouble(out dv)) return (int)Math.Round(dv);
+            }
+            else if (v.ValueKind == JsonValueKind.String)
+            {
+                int pv;
+                if (int.TryParse(v.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out pv)) return pv;
+            }
+            return fallback;
         }
 
-        private static bool ReadBool(Dictionary<string, object> d, string key, bool fallback)
+        private static bool ReadBool(JsonElement obj, string key, bool fallback)
         {
-            object v;
-            if (!d.TryGetValue(key, out v) || v == null) return fallback;
-            try { return Convert.ToBoolean(v); } catch { return fallback; }
+            JsonElement v;
+            if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(key, out v)) return fallback;
+            if (v.ValueKind == JsonValueKind.True) return true;
+            if (v.ValueKind == JsonValueKind.False) return false;
+            if (v.ValueKind == JsonValueKind.Number)
+            {
+                int iv;
+                if (v.TryGetInt32(out iv)) return iv != 0;
+            }
+            else if (v.ValueKind == JsonValueKind.String)
+            {
+                bool pb;
+                if (bool.TryParse(v.GetString(), out pb)) return pb;
+            }
+            return fallback;
         }
 
         private static int ClampDim(int v) { return v < 64 ? 64 : (v > 2048 ? 2048 : v); }

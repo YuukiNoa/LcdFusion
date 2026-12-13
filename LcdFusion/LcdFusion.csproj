@@ -2,12 +2,13 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net48</TargetFramework>
+    <TargetFramework>net8.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <PlatformTarget>x64</PlatformTarget>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <Prefer32Bit>false</Prefer32Bit>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>LcdFusion</RootNamespace>
     <AssemblyName>LcdFusion</AssemblyName>
     <StartupObject>LcdFusion.Program</StartupObject>
@@ -18,15 +19,15 @@
     <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
   </PropertyGroup>
 
-  <!-- NuGet dependencies: LibreHardwareMonitorLib 0.9.6+ uses PawnIO instead of WinRing0. -->
+  <!-- NuGet dependencies: LibreHardwareMonitorLib 0.9.6+ uses PawnIO instead of WinRing0.
+       System.IO.Ports and System.Management versions align with LibreHardwareMonitorLib 0.9.6's net8.0 group. -->
   <ItemGroup>
-    <PackageReference Include="LibUsbDotNet" Version="2.2.29" />
+    <PackageReference Include="HidSharp" Version="2.6.4" NoWarn="NU1701" />
+    <PackageReference Include="LibUsbDotNet" Version="2.2.29" NoWarn="NU1701" />
     <PackageReference Include="LibreHardwareMonitorLib" Version="0.9.6" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <Reference Include="System.Management" />
-    <Reference Include="System.Web.Extensions" />
+    <PackageReference Include="System.Drawing.Common" Version="8.0.11" />
+    <PackageReference Include="System.IO.Ports" Version="10.0.3" />
+    <PackageReference Include="System.Management" Version="10.0.2" />
   </ItemGroup>
 
   <!-- Shared protocol code lives outside the project folder. -->

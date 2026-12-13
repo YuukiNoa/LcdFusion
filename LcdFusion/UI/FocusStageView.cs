@@ -10,13 +10,32 @@ namespace LcdFusion.UI
     // Single-screen focused editing stage: top-left Back + Name + Resolution, enlarged interactive bezel, bottom ghost controls.
     internal sealed class FocusStageView : Grid
     {
+        private static readonly DropShadowEffect SharedFocusShadow = CreateFrozenFocusShadow();
+
+        private static DropShadowEffect CreateFrozenFocusShadow()
+        {
+            var eff = new DropShadowEffect
+            {
+                Color = Colors.Black,
+                BlurRadius = 32,
+                ShadowDepth = 10,
+                Direction = 270,
+                Opacity = 0.62
+            };
+            eff.Freeze();
+            return eff;
+        }
+
         private readonly Button _backBtn;
         private readonly TextBlock _titleText;
         private readonly TextBlock _resText;
         private readonly Grid _stageCenter;
+        private readonly Border _bezelShadow;
         private readonly Border _bezel;
         private readonly Grid _bezelContent;
         private readonly Image _previewImg;
+        private readonly Grid _powerOffMask;
+        private readonly TextBlock _powerOffLabel;
         private readonly UiIcons.LedDotButton _ledBtn;
         private readonly Button _rotBtn;
         private readonly Button _circleBtn;
@@ -29,6 +48,10 @@ namespace LcdFusion.UI
         private double _panStartY;
         private double _lastCenterW = 448.0;
         private double _lastCenterH = 384.0;
+        private double _lastBezelW = -1;
+        private double _lastBezelH = -1;
+        private double _lastBezelRadius = -1;
+        private bool _lastBezelRoundMask;
 
         public event Action BackClicked;
         public event Action<string> PowerToggled;
@@ -43,7 +66,7 @@ namespace LcdFusion.UI
             RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            // Top-left Focus Header: ←  ScreenName  Resolution (Resolution is ONLY shown here!)
+            // Top-left Focus Header: ←  ScreenName  Resolution
             var header = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -88,30 +111,40 @@ namespace LcdFusion.UI
                 Margin = new Thickness(8, 12, 8, 12)
             };
 
+            // Sibling cached shadow decoupled from live 30fps preview Image (zero per-frame blur shader re-runs).
+            _bezelShadow = new Border
+            {
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false,
+                CacheMode = new BitmapCache(),
+                Effect = SharedFocusShadow
+            };
+            _bezelShadow.SetResourceReference(Border.BackgroundProperty, "BezelBg");
+            _stageCenter.Children.Add(_bezelShadow);
+
             _previewImg = new Image
             {
                 Stretch = Stretch.UniformToFill,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
                 SnapsToDevicePixels = true
             };
-            RenderOptions.SetBitmapScalingMode(_previewImg, BitmapScalingMode.HighQuality);
+            RenderOptions.SetBitmapScalingMode(_previewImg, BitmapScalingMode.Linear);
 
             _bezelContent = new Grid { ClipToBounds = true };
             _bezelContent.Children.Add(_previewImg);
+
+            Border powerOffBadge;
+            _powerOffMask = UiIcons.CreatePowerOffMask(compact: false, out powerOffBadge, out _powerOffLabel);
+            _bezelContent.Children.Add(_powerOffMask);
 
             _bezel = new Border
             {
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 BorderThickness = new Thickness(2),
-                Child = _bezelContent,
-                Effect = new DropShadowEffect
-                {
-                    Color = Colors.Black,
-                    BlurRadius = 32,
-                    ShadowDepth = 10,
-                    Direction = 270,
-                    Opacity = 0.62
-                }
+                Child = _bezelContent
             };
             _bezel.SetResourceReference(Border.BackgroundProperty, "BezelBg");
             _bezel.SetResourceReference(Border.BorderBrushProperty, "BezelBorder");
@@ -119,6 +152,7 @@ namespace LcdFusion.UI
             _bezel.MouseLeftButtonDown += OnBezelMouseDown;
             _bezel.MouseMove += OnBezelMouseMove;
             _bezel.MouseLeftButtonUp += OnBezelMouseUp;
+            _bezel.LostMouseCapture += OnBezelLostMouseCapture;
             _bezel.MouseWheel += OnBezelMouseWheel;
 
             _stageCenter.Children.Add(_bezel);
@@ -176,9 +210,29 @@ namespace LcdFusion.UI
 
         public void Bind(ScreenViewModel model, ContentEngine engine)
         {
+            CancelDrag();
             _model = model;
             _engine = engine;
+            _lastBezelW = -1;
             Refresh();
+        }
+
+        public void Unbind()
+        {
+            CancelDrag();
+            _model = null;
+            _engine = null;
+            _previewImg.Source = null;
+        }
+
+        private void CancelDrag()
+        {
+            if (_dragging)
+            {
+                _dragging = false;
+                if (_bezel.IsMouseCaptured)
+                    _bezel.ReleaseMouseCapture();
+            }
         }
 
         public void Refresh()
@@ -194,9 +248,11 @@ namespace LcdFusion.UI
             UiIcons.ApplyFastTooltip(_circleBtn, Loc.T("tip.circleMask"));
             _circleBtn.SetResourceReference(StyleProperty, _model.RoundMask ? "GhostToggleBtn" : "GhostIconBtn");
 
-            _previewImg.Visibility = _model.IsPoweredOn ? Visibility.Visible : Visibility.Collapsed;
-            if (_model.IsPoweredOn && _model.PreviewBitmap != null)
+            _previewImg.Visibility = Visibility.Visible;
+            if (_previewImg.Source != _model.PreviewBitmap)
                 _previewImg.Source = _model.PreviewBitmap;
+            _powerOffMask.Visibility = _model.IsPoweredOn ? Visibility.Collapsed : Visibility.Visible;
+            _powerOffLabel.Text = Loc.T("tip.powerOff");
 
             bool canPanZoom = CanTransformCurrentScene();
             _bezel.Cursor = canPanZoom ? Cursors.Hand : Cursors.Arrow;
@@ -247,33 +303,47 @@ namespace LcdFusion.UI
                 radius = 16;
             }
 
+            if (_lastBezelW == bw && _lastBezelH == bh && _lastBezelRadius == radius && _lastBezelRoundMask == _model.RoundMask)
+                return;
+
+            _lastBezelW = bw;
+            _lastBezelH = bh;
+            _lastBezelRadius = radius;
+            _lastBezelRoundMask = _model.RoundMask;
+
+            var corner = new CornerRadius(radius);
+            _bezelShadow.Width = bw;
+            _bezelShadow.Height = bh;
+            _bezelShadow.CornerRadius = corner;
+
             _bezel.Width = bw;
             _bezel.Height = bh;
-            _bezel.CornerRadius = new CornerRadius(radius);
+            _bezel.CornerRadius = corner;
 
             double innerW = Math.Max(1, bw - 4);
             double innerH = Math.Max(1, bh - 4);
             double innerRad = Math.Max(0, radius - 2);
-            if (_model.RoundMask)
-                _bezelContent.Clip = new EllipseGeometry(new Rect(0, 0, innerW, innerH));
-            else
-                _bezelContent.Clip = new RectangleGeometry(new Rect(0, 0, innerW, innerH), innerRad, innerRad);
+            Geometry clip = _model.RoundMask
+                ? (Geometry)new EllipseGeometry(new Rect(0, 0, innerW, innerH))
+                : new RectangleGeometry(new Rect(0, 0, innerW, innerH), innerRad, innerRad);
+            clip.Freeze();
+            _bezelContent.Clip = clip;
         }
 
         private bool CanTransformCurrentScene()
         {
             if (_model == null || _engine == null || !_model.IsPoweredOn) return false;
-            return _engine.Scene(_model.ScreenKey).HasTransformableMedia();
+            return _engine.GetSceneSnapshot(_model.ScreenKey).HasTransformableMedia();
         }
 
         private void OnBezelMouseDown(object sender, MouseButtonEventArgs e)
         {
             if (!CanTransformCurrentScene()) return;
-            LcdScene scene = _engine.Scene(_model.ScreenKey);
+            SceneSnapshot snap = _engine.GetSceneSnapshot(_model.ScreenKey);
             _dragging = true;
             _dragStartPos = e.GetPosition(_bezel);
-            _panStartX = scene.PanX;
-            _panStartY = scene.PanY;
+            _panStartX = snap.PanX;
+            _panStartY = snap.PanY;
             _bezel.Cursor = Cursors.SizeAll;
             _bezel.CaptureMouse();
             e.Handled = true;
@@ -304,10 +374,19 @@ namespace LcdFusion.UI
         {
             if (!_dragging) return;
             _dragging = false;
-            _bezel.ReleaseMouseCapture();
+            if (_bezel.IsMouseCaptured)
+                _bezel.ReleaseMouseCapture();
             _bezel.Cursor = CanTransformCurrentScene() ? Cursors.Hand : Cursors.Arrow;
             if (_model != null && TransformChanged != null) TransformChanged(_model.ScreenKey);
             e.Handled = true;
+        }
+
+        private void OnBezelLostMouseCapture(object sender, MouseEventArgs e)
+        {
+            if (!_dragging) return;
+            _dragging = false;
+            _bezel.Cursor = CanTransformCurrentScene() ? Cursors.Hand : Cursors.Arrow;
+            if (_model != null && TransformChanged != null) TransformChanged(_model.ScreenKey);
         }
 
         private void OnBezelMouseWheel(object sender, MouseWheelEventArgs e)

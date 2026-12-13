@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO.MemoryMappedFiles;
 using System.Management;
 using System.Text;
+using System.Threading;
 using LibreHardwareMonitor.Hardware;
 
 namespace LcdFusion
@@ -11,7 +12,7 @@ namespace LcdFusion
     internal sealed class SensorReading
     {
         public bool Available;
-        public string Source = "Nessuna sorgente";
+        public string Source = "None";
 
         // CPU
         public string CpuName = "";
@@ -37,55 +38,80 @@ namespace LcdFusion
         public bool HasRamLoad; public double RamLoad; public double RamUsedGb; public double RamTotalGb;
     }
 
-    // Reads CPU/GPU/RAM sensors. Primary source is the bundled LibreHardwareMonitorLib
-    // (self-contained, needs admin for full CPU data). Falls back to a running HWiNFO
-    // (shared memory) or LibreHardwareMonitor / OpenHardwareMonitor (WMI) for temp/load.
+    // Reads CPU/GPU/RAM sensors. Primary source is bundled LibreHardwareMonitorLib 0.9.6+ (PawnIO),
+    // caching resolved primary CPU/GPU/Memory nodes so unused/sleeping dGPUs are not woken on every tick.
+    // Falls back to HWiNFO shared memory or LHM/OHM WMI with failure cooldown TTLs.
     internal static class SensorService
     {
-        private static readonly Stopwatch SmoothClock = Stopwatch.StartNew();
+        private const long FallbackCooldownMs = 30000;
+        private const long LhmReopenBackoffMs = 5000;
+
+        private static readonly Stopwatch Clock = Stopwatch.StartNew();
         private static readonly SensorSmoother Smoother = new SensorSmoother();
+        private static int _closeEpoch;
+
+        private static long _hwInfoBackoffUntilMs;
+        private static long _wmiLhmBackoffUntilMs;
+        private static long _wmiOhmBackoffUntilMs;
 
         public static SensorReading Read()
         {
+            int epoch = Volatile.Read(ref _closeEpoch);
+            long now = Clock.ElapsedMilliseconds;
             SensorReading reading = null;
+
             try
             {
-                SensorReading lhm = ReadLhm();
+                SensorReading lhm = ReadLhm(now);
                 if (lhm.Available) reading = lhm;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("Sensors", "LHM read exception: " + ex.Message);
+            }
 
-            if (reading == null)
+            if (reading == null && now >= Volatile.Read(ref _hwInfoBackoffUntilMs))
             {
                 SensorReading hw = ReadHwInfo();
                 if (hw.Available) reading = hw;
+                else Volatile.Write(ref _hwInfoBackoffUntilMs, now + FallbackCooldownMs);
             }
-            if (reading == null)
+
+            if (reading == null && now >= Volatile.Read(ref _wmiLhmBackoffUntilMs))
             {
                 SensorReading wmi = ReadWmi("root\\LibreHardwareMonitor", "LibreHardwareMonitor");
                 if (wmi.Available) reading = wmi;
+                else Volatile.Write(ref _wmiLhmBackoffUntilMs, now + FallbackCooldownMs);
             }
-            if (reading == null)
+
+            if (reading == null && now >= Volatile.Read(ref _wmiOhmBackoffUntilMs))
             {
                 SensorReading ohm = ReadWmi("root\\OpenHardwareMonitor", "OpenHardwareMonitor");
                 if (ohm.Available) reading = ohm;
+                else Volatile.Write(ref _wmiOhmBackoffUntilMs, now + FallbackCooldownMs);
             }
 
             if (reading == null) return new SensorReading();
-            Smoother.Apply(reading, SmoothClock.ElapsedMilliseconds);
+
+            // Skip smoothing if Close() ran concurrently while we were sampling.
+            if (Volatile.Read(ref _closeEpoch) == epoch)
+                Smoother.Apply(reading, Clock.ElapsedMilliseconds);
+
             return reading;
         }
 
         public static void Close()
         {
+            Interlocked.Increment(ref _closeEpoch);
             lock (LhmLock)
             {
-                if (_computer != null)
-                {
-                    try { _computer.Close(); } catch { }
-                    _computer = null;
-                }
+                CloseComputerLocked();
+                _lhmBackoffUntilMs = 0;
+                _lhmConsecutiveErrors = 0;
             }
+            Volatile.Write(ref _hwInfoBackoffUntilMs, 0);
+            Volatile.Write(ref _wmiLhmBackoffUntilMs, 0);
+            Volatile.Write(ref _wmiOhmBackoffUntilMs, 0);
             Smoother.Reset();
         }
 
@@ -155,6 +181,11 @@ namespace LcdFusion
                         }
                         r.CpuTempC = _cpuTempEma;
                     }
+                    else if (r.HasCpuTemp)
+                    {
+                        if (_hasCpuTemp) r.CpuTempC = _cpuTempEma;
+                        else { r.HasCpuTemp = false; r.CpuTempC = 0; }
+                    }
 
                     if (r.HasGpuTemp && IsValidTemp(r.GpuTempC))
                     {
@@ -162,31 +193,46 @@ namespace LcdFusion
                         _hasGpuTemp = true;
                         r.GpuTempC = _gpuTempEma;
                     }
+                    else if (r.HasGpuTemp)
+                    {
+                        if (_hasGpuTemp) r.GpuTempC = _gpuTempEma;
+                        else { r.HasGpuTemp = false; r.GpuTempC = 0; }
+                    }
 
-                    if (r.HasCpuLoad)
+                    if (r.HasCpuLoad && IsFinite(r.CpuLoad))
                     {
                         double clamped = Clamp(r.CpuLoad, 0, 100);
                         _cpuLoadEma = _hasCpuLoad ? _cpuLoadEma + GeneralAlpha * (clamped - _cpuLoadEma) : clamped;
                         _hasCpuLoad = true;
                         r.CpuLoad = _cpuLoadEma;
                     }
+                    else if (r.HasCpuLoad)
+                    {
+                        if (_hasCpuLoad) r.CpuLoad = _cpuLoadEma;
+                        else { r.HasCpuLoad = false; r.CpuLoad = 0; }
+                    }
 
-                    if (r.HasGpuLoad)
+                    if (r.HasGpuLoad && IsFinite(r.GpuLoad))
                     {
                         double clamped = Clamp(r.GpuLoad, 0, 100);
                         _gpuLoadEma = _hasGpuLoad ? _gpuLoadEma + GeneralAlpha * (clamped - _gpuLoadEma) : clamped;
                         _hasGpuLoad = true;
                         r.GpuLoad = _gpuLoadEma;
                     }
+                    else if (r.HasGpuLoad)
+                    {
+                        if (_hasGpuLoad) r.GpuLoad = _gpuLoadEma;
+                        else { r.HasGpuLoad = false; r.GpuLoad = 0; }
+                    }
 
-                    if (r.HasCpuPower && r.CpuPowerW >= 0 && r.CpuPowerW <= 1000)
+                    if (r.HasCpuPower && IsFinite(r.CpuPowerW) && r.CpuPowerW >= 0 && r.CpuPowerW <= 1000)
                     {
                         _cpuPowerEma = _hasCpuPower ? _cpuPowerEma + GeneralAlpha * (r.CpuPowerW - _cpuPowerEma) : r.CpuPowerW;
                         _hasCpuPower = true;
                         r.CpuPowerW = _cpuPowerEma;
                     }
 
-                    if (r.HasGpuPower && r.GpuPowerW >= 0 && r.GpuPowerW <= 1500)
+                    if (r.HasGpuPower && IsFinite(r.GpuPowerW) && r.GpuPowerW >= 0 && r.GpuPowerW <= 1500)
                     {
                         _gpuPowerEma = _hasGpuPower ? _gpuPowerEma + GeneralAlpha * (r.GpuPowerW - _gpuPowerEma) : r.GpuPowerW;
                         _hasGpuPower = true;
@@ -205,78 +251,203 @@ namespace LcdFusion
 
             private static double Clamp(double v, double lo, double hi)
             {
+                if (double.IsNaN(v)) return lo;
                 return v < lo ? lo : (v > hi ? hi : v);
             }
         }
 
+        private static bool IsFinite(double v)
+        {
+            return !double.IsNaN(v) && !double.IsInfinity(v);
+        }
+
         private static bool IsValidTemp(double v)
         {
-            return !double.IsNaN(v) && !double.IsInfinity(v) && v > 0.0 && v <= 125.0;
+            return IsFinite(v) && v > 0.0 && v <= 125.0;
         }
 
         // ---- LibreHardwareMonitorLib (bundled) --------------------------------------
 
         private static readonly object LhmLock = new object();
         private static Computer _computer;
-        private static readonly UpdateVisitor Visitor = new UpdateVisitor();
+        private static IHardware _cachedCpu;
+        private static IHardware _cachedGpu;
+        private static IHardware _cachedMemory;
+        private static long _lhmBackoffUntilMs;
+        private static int _lhmConsecutiveErrors;
 
-        private sealed class UpdateVisitor : IVisitor
+        private static void CloseComputerLocked()
         {
-            public void VisitComputer(IComputer computer) { computer.Traverse(this); }
-            public void VisitHardware(IHardware hardware)
+            _cachedCpu = null;
+            _cachedGpu = null;
+            _cachedMemory = null;
+            if (_computer != null)
             {
-                hardware.Update();
-                foreach (IHardware sub in hardware.SubHardware) sub.Accept(this);
+                try { _computer.Close(); } catch { }
+                _computer = null;
             }
-            public void VisitSensor(ISensor sensor) { }
-            public void VisitParameter(IParameter parameter) { }
         }
 
-        private static SensorReading ReadLhm()
+        private static void UpdateHardwareTree(IHardware hardware)
+        {
+            if (hardware == null) return;
+            hardware.Update();
+            IHardware[] subs = hardware.SubHardware;
+            if (subs != null)
+            {
+                for (int i = 0; i < subs.Length; i++)
+                    UpdateHardwareTree(subs[i]);
+            }
+        }
+
+        private static SensorReading ReadLhm(long nowMs)
         {
             SensorReading reading = new SensorReading();
             lock (LhmLock)
             {
                 if (_computer == null)
                 {
+                    if (nowMs < _lhmBackoffUntilMs)
+                        return reading;
+
                     try
                     {
                         if (LibreHardwareMonitor.PawnIo.PawnIo.IsInstalled)
-                        {
                             AppLogger.Info("Sensors", "PawnIO driver detected (v" + LibreHardwareMonitor.PawnIo.PawnIo.Version + ").");
-                        }
                         else
-                        {
                             AppLogger.Warn("Sensors", "PawnIO driver is not installed; CPU temperature/power sensors require PawnIO (https://pawnio.eu/).");
-                        }
                     }
                     catch { }
 
                     Computer computer = new Computer { IsCpuEnabled = true, IsGpuEnabled = true, IsMemoryEnabled = true };
-                    computer.Open();
-                    _computer = computer;
+                    try
+                    {
+                        computer.Open();
+                        _computer = computer;
+                        ResolveHardwareNodesLocked(computer);
+                        _lhmConsecutiveErrors = 0;
+                    }
+                    catch (Exception ex)
+                    {
+                        try { computer.Close(); } catch { }
+                        _lhmBackoffUntilMs = nowMs + LhmReopenBackoffMs;
+                        AppLogger.Warn("Sensors", "LibreHardwareMonitor Computer.Open failed: " + ex.Message);
+                        return reading;
+                    }
                 }
-                _computer.Accept(Visitor);
 
-                IHardware cpu = null, memory = null;
-                List<IHardware> gpus = new List<IHardware>();
-                foreach (IHardware h in _computer.Hardware)
+                try
                 {
-                    if (h.HardwareType == HardwareType.Cpu) { if (cpu == null) cpu = h; }
-                    else if (h.HardwareType == HardwareType.Memory) { if (memory == null) memory = h; }
-                    else if (h.HardwareType == HardwareType.GpuAmd || h.HardwareType == HardwareType.GpuNvidia || h.HardwareType == HardwareType.GpuIntel)
-                        gpus.Add(h);
+                    // Update ONLY the selected CPU, primary GPU, and physical memory nodes
+                    // (avoids waking unused/sleeping discrete GPUs on hybrid-graphics laptops).
+                    UpdateHardwareTree(_cachedCpu);
+                    UpdateHardwareTree(_cachedGpu);
+                    UpdateHardwareTree(_cachedMemory);
+
+                    if (_cachedCpu != null) ReadCpu(_cachedCpu, reading);
+                    if (_cachedGpu != null) ReadGpu(_cachedGpu, reading);
+                    if (_cachedMemory != null) ReadMemory(_cachedMemory, reading);
+
+                    reading.Available = reading.HasCpuTemp || reading.HasCpuLoad || reading.HasGpuTemp || reading.HasGpuLoad;
+                    if (reading.Available)
+                    {
+                        reading.Source = "LibreHardwareMonitor";
+                        _lhmConsecutiveErrors = 0;
+                    }
                 }
-
-                if (cpu != null) ReadCpu(cpu, reading);
-                IHardware gpu = PickGpu(gpus);
-                if (gpu != null) ReadGpu(gpu, reading);
-                if (memory != null) ReadMemory(memory, reading);
-
-                reading.Available = reading.HasCpuTemp || reading.HasCpuLoad || reading.HasGpuTemp || reading.HasGpuLoad;
-                if (reading.Available) reading.Source = "LibreHardwareMonitor";
+                catch (Exception ex)
+                {
+                    _lhmConsecutiveErrors++;
+                    if (_lhmConsecutiveErrors >= 3)
+                    {
+                        AppLogger.Warn("Sensors", "LHM update failed repeatedly (" + ex.Message + "); scheduling reopen.");
+                        CloseComputerLocked();
+                        _lhmBackoffUntilMs = nowMs + LhmReopenBackoffMs;
+                        _lhmConsecutiveErrors = 0;
+                    }
+                }
             }
             return reading;
+        }
+
+        private static void ResolveHardwareNodesLocked(Computer computer)
+        {
+            _cachedCpu = null;
+            _cachedGpu = null;
+            _cachedMemory = null;
+
+            var gpus = new List<IHardware>();
+            var memories = new List<IHardware>();
+            foreach (IHardware h in computer.Hardware)
+            {
+                if (h.HardwareType == HardwareType.Cpu)
+                {
+                    if (_cachedCpu == null) _cachedCpu = h;
+                }
+                else if (h.HardwareType == HardwareType.Memory)
+                {
+                    memories.Add(h);
+                }
+                else if (h.HardwareType == HardwareType.GpuAmd || h.HardwareType == HardwareType.GpuNvidia || h.HardwareType == HardwareType.GpuIntel)
+                {
+                    gpus.Add(h);
+                }
+            }
+
+            // One-time initial update on GPUs to identify VRAM sizes and pick primary discrete GPU.
+            if (gpus.Count == 1)
+            {
+                _cachedGpu = gpus[0];
+            }
+            else if (gpus.Count > 1)
+            {
+                for (int i = 0; i < gpus.Count; i++)
+                {
+                    try { gpus[i].Update(); } catch { }
+                }
+                _cachedGpu = PickGpu(gpus);
+            }
+
+            // Pick the physical GenericMemory node (exposing Load "Memory") rather than Virtual Memory or DIMM SPD nodes.
+            _cachedMemory = PickPhysicalMemory(memories);
+        }
+
+        private static IHardware PickPhysicalMemory(List<IHardware> memories)
+        {
+            if (memories.Count == 0) return null;
+            if (memories.Count == 1) return memories[0];
+
+            IHardware fallback = null;
+            for (int i = 0; i < memories.Count; i++)
+            {
+                IHardware m = memories[i];
+                try { m.Update(); } catch { }
+                string name = m.Name ?? "";
+                bool isVirtual = name.IndexOf("virtual", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                bool hasMemLoad = false;
+                foreach (ISensor s in m.Sensors)
+                {
+                    if (s.SensorType == SensorType.Load &&
+                        string.Equals(s.Name, "Memory", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasMemLoad = true;
+                        break;
+                    }
+                }
+                if (hasMemLoad && !isVirtual) return m;
+                if (hasMemLoad && fallback == null) fallback = m;
+            }
+            return fallback ?? memories[0];
+        }
+
+        internal static int ScoreCpuPowerName(string low)
+        {
+            if (string.IsNullOrEmpty(low)) return 0;
+            if (low == "package" || low == "cpu package") return 3;
+            if (low.Contains("package")) return 2;
+            if (low.Contains("ppt")) return 1;
+            return 0;
         }
 
         private static void ReadCpu(IHardware cpu, SensorReading r)
@@ -286,19 +457,19 @@ namespace LcdFusion
             Dictionary<int, int> coreCnt = new Dictionary<int, int>();
             double bestTemp = double.NaN; int bestTempScore = int.MinValue;
             double maxClock = double.NaN;
-            double bestPower = double.NaN; int bestPowerScore = int.MinValue;
+            double bestPower = double.NaN; int bestPowerScore = 0;
             foreach (ISensor s in cpu.Sensors)
             {
                 if (s.Value == null) continue;
                 double v = (double)s.Value.Value;
-                if (double.IsNaN(v) || double.IsInfinity(v)) continue;
+                if (!IsFinite(v)) continue;
                 string low = (s.Name ?? "").ToLowerInvariant();
                 switch (s.SensorType)
                 {
                     case SensorType.Temperature:
                         if (!IsValidTemp(v)) break;
                         if (low.Contains("distance") || low.Contains("tjmax")) break;
-                        int sc = (low.Contains("tctl") || low.Contains("tdie")) ? 4
+                        int sc = (low.Contains("tctl") || low.Contains("tdie")) ? (low.Contains("ccd") ? 3 : 4)
                             : (low.Contains("package") ? 3
                             : (low.Contains("core average") ? 2
                             : (low.Contains("ccd") ? 0 : 1)));
@@ -309,7 +480,7 @@ namespace LcdFusion
                         else
                         {
                             int idx = CoreIndex(s.Name);
-                            if (idx > 0)
+                            if (idx >= 0)
                             {
                                 double prev;
                                 coreSum[idx] = coreSum.TryGetValue(idx, out prev) ? prev + v : v;
@@ -323,7 +494,7 @@ namespace LcdFusion
                             if (double.IsNaN(maxClock) || v > maxClock) maxClock = v;
                         break;
                     case SensorType.Power:
-                        int psc = (low == "package" || low == "cpu package") ? 3 : (low.Contains("package") ? 2 : (low.Contains("ppt") ? 1 : -1));
+                        int psc = ScoreCpuPowerName(low);
                         if (psc > bestPowerScore) { bestPowerScore = psc; bestPower = v; }
                         break;
                 }
@@ -355,7 +526,8 @@ namespace LcdFusion
             {
                 double vram = 0;
                 foreach (ISensor s in g.Sensors)
-                    if (s.SensorType == SensorType.SmallData && s.Value != null && (s.Name ?? "").ToLowerInvariant() == "gpu memory total")
+                    if (s.SensorType == SensorType.SmallData && s.Value != null &&
+                        string.Equals(s.Name, "GPU Memory Total", StringComparison.OrdinalIgnoreCase))
                         vram = (double)s.Value.Value;
                 if (vram > bestVram) { bestVram = vram; best = g; }
             }
@@ -370,6 +542,7 @@ namespace LcdFusion
             {
                 if (s.Value == null) continue;
                 double v = (double)s.Value.Value;
+                if (!IsFinite(v)) continue;
                 string low = (s.Name ?? "").ToLowerInvariant();
                 switch (s.SensorType)
                 {
@@ -416,6 +589,7 @@ namespace LcdFusion
             {
                 if (s.Value == null) continue;
                 double v = (double)s.Value.Value;
+                if (!IsFinite(v)) continue;
                 string low = (s.Name ?? "").ToLowerInvariant();
                 if (s.SensorType == SensorType.Load && low == "memory") { r.HasRamLoad = true; r.RamLoad = v; }
                 else if (s.SensorType == SensorType.Data && low == "memory used") used = v;
@@ -427,8 +601,10 @@ namespace LcdFusion
         private static int CoreIndex(string name)
         {
             if (string.IsNullOrEmpty(name)) return -1;
-            string low = name.ToLowerInvariant();
-            if (!low.Contains("core") || low.Contains("max") || low.Contains("average") || low.Contains("total"))
+            if (name.IndexOf("core", StringComparison.OrdinalIgnoreCase) < 0 ||
+                name.IndexOf("max", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("average", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("total", StringComparison.OrdinalIgnoreCase) >= 0)
                 return -1;
             int hash = name.IndexOf('#');
             if (hash < 0) return -1;
@@ -438,7 +614,11 @@ namespace LcdFusion
             while (i < name.Length && name[i] >= '0' && name[i] <= '9') i++;
             if (i == start) return -1;
             int n;
-            return int.TryParse(name.Substring(start, i - start), out n) ? n : -1;
+            if (!int.TryParse(name.Substring(start, i - start), out n)) return -1;
+            // Distinguish Intel hybrid E-Cores from P-Cores so they don't collide on index #1.
+            if (name.IndexOf("e-core", StringComparison.OrdinalIgnoreCase) >= 0)
+                return 1000 + n;
+            return n;
         }
 
         // ---- HWiNFO shared memory (HWiNFO_SENS_SM2) — temp/load fallback ------------
@@ -459,6 +639,7 @@ namespace LcdFusion
             {
                 mmf = MemoryMappedFile.OpenExisting("Global\\HWiNFO_SENS_SM2", MemoryMappedFileRights.Read);
                 view = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+                if (view.Capacity < 44) return reading;
 
                 uint readingOffset = view.ReadUInt32(HeaderReadingOffset);
                 uint readingSize = view.ReadUInt32(HeaderReadingSize);
@@ -471,22 +652,25 @@ namespace LcdFusion
                 for (uint i = 0; i < readingCount; i++)
                 {
                     long basePos = readingOffset + (long)i * readingSize;
+                    if (basePos + readingSize > view.Capacity) break;
+
                     uint type = view.ReadUInt32(basePos + ReadType);
                     view.ReadArray(basePos + ReadLabelUser, labelBuffer, 0, 128);
                     string label = AsciiZ(labelBuffer);
                     double value = view.ReadDouble(basePos + ReadValue);
+                    if (!IsFinite(value)) continue;
                     string lower = label.ToLowerInvariant();
 
                     if (type == 1)
                     {
                         if (!IsValidTemp(value)) continue;
-                        if (IsCpu(lower) && PreferTemp(label, cpuTemp)) cpuTemp = value;
-                        else if (IsGpu(lower) && PreferTemp(label, gpuTemp)) gpuTemp = value;
+                        if (IsCpu(lower) && PreferTempLower(lower, cpuTemp)) cpuTemp = value;
+                        else if (IsGpu(lower) && PreferTempLower(lower, gpuTemp)) gpuTemp = value;
                     }
                     else if (type == 7)
                     {
                         if (IsCpuLoad(lower) && double.IsNaN(cpuLoad)) cpuLoad = value;
-                        else if (IsGpu(lower) && double.IsNaN(gpuLoad)) gpuLoad = value;
+                        else if (IsGpu(lower) && (lower.Contains("core") || lower.Contains("d3d") || double.IsNaN(gpuLoad))) gpuLoad = value;
                     }
                 }
 
@@ -501,10 +685,9 @@ namespace LcdFusion
             }
         }
 
-        private static bool PreferTemp(string label, double current)
+        private static bool PreferTempLower(string lower, double current)
         {
             if (double.IsNaN(current)) return true;
-            string lower = label.ToLowerInvariant();
             return lower.Contains("tctl") || lower.Contains("tdie") || lower.Contains("package") ||
                    lower.Contains("gpu temperature") || lower.Contains("edge");
         }
@@ -538,12 +721,12 @@ namespace LcdFusion
                     {
                         using (mo)
                         {
-                            string id = Convert.ToString(mo["Identifier"]).ToLowerInvariant();
-                            string name = Convert.ToString(mo["Name"]);
+                            string id = (Convert.ToString(mo["Identifier"]) ?? "").ToLowerInvariant();
+                            string nameLower = (Convert.ToString(mo["Name"]) ?? "").ToLowerInvariant();
                             double value = ToDouble(mo["Value"]);
                             if (!IsValidTemp(value)) continue;
-                            if (id.Contains("cpu") && (double.IsNaN(cpuTemp) || PreferTemp(name, cpuTemp))) cpuTemp = value;
-                            else if (id.Contains("gpu") && (double.IsNaN(gpuTemp) || PreferTemp(name, gpuTemp))) gpuTemp = value;
+                            if (id.Contains("cpu") && (double.IsNaN(cpuTemp) || PreferTempLower(nameLower, cpuTemp))) cpuTemp = value;
+                            else if (id.Contains("gpu") && (double.IsNaN(gpuTemp) || PreferTempLower(nameLower, gpuTemp))) gpuTemp = value;
                         }
                     }
                 }

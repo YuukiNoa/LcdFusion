@@ -1,6 +1,7 @@
 using Microsoft.Win32.SafeHandles;
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -11,8 +12,8 @@ using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
-using System.Web.Script.Serialization;
 
 namespace LcdFusion
 {
@@ -166,6 +167,9 @@ namespace LcdFusion
         private const int SE_KERNEL_OBJECT = 6;
         private const uint LABEL_SECURITY_INFORMATION = 0x00000010;
         private const uint SDDL_REVISION_1 = 1;
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+        private const uint PAGE_READWRITE = 0x04;
+        private const int ERROR_ALREADY_EXISTS = 183;
 
         public static uint GetCurrentProcessIntegrityRid()
         {
@@ -208,30 +212,73 @@ namespace LcdFusion
             }
         }
 
-        // Scopes the named section DACL to the current user (ReadWrite) + Administrators/SYSTEM (FullControl).
-        public static MemoryMappedFileSecurity CreateSharedMemorySecurity()
+        // Builds the atomic SDDL securing the shared memory section:
+        // Administrators/SYSTEM get Full Access (GA), current user gets Read/Write (GRGW),
+        // and Medium Mandatory Level (NO_WRITE_UP) allows de-elevated Medium-IL renderer children to open it.
+        internal static string BuildSharedMemorySddl(string userSid, bool includeMediumLabel)
         {
+            string dacl = !string.IsNullOrEmpty(userSid)
+                ? "D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;GRGW;;;" + userSid + ")"
+                : "D:(A;;GA;;;BA)(A;;GA;;;SY)";
+            return includeMediumLabel ? (dacl + "S:(ML;;NW;;;ME)") : dacl;
+        }
+
+        // Atomically creates a named page-file-backed section with both DACL and Medium Mandatory Label
+        // applied at kernel creation time (zero TOCTOU window), then transfers sole handle ownership to MemoryMappedFile.
+        public static MemoryMappedFile CreateSecuredSharedMemory(string name, long size)
+        {
+            if (string.IsNullOrEmpty(name)) throw new ArgumentException("Shared memory name is required.", nameof(name));
+            if (size <= 0) throw new ArgumentOutOfRangeException(nameof(size));
+
+            string userSid = null;
             try
             {
-                var sec = new MemoryMappedFileSecurity();
                 using (WindowsIdentity id = WindowsIdentity.GetCurrent())
                 {
                     if (id != null && id.User != null)
-                        sec.AddAccessRule(new AccessRule<MemoryMappedFileRights>(id.User, MemoryMappedFileRights.ReadWrite, AccessControlType.Allow));
+                        userSid = id.User.Value;
                 }
-                sec.AddAccessRule(new AccessRule<MemoryMappedFileRights>(
-                    new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-                    MemoryMappedFileRights.FullControl,
-                    AccessControlType.Allow));
-                sec.AddAccessRule(new AccessRule<MemoryMappedFileRights>(
-                    new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
-                    MemoryMappedFileRights.FullControl,
-                    AccessControlType.Allow));
-                return sec;
             }
-            catch
+            catch { }
+
+            bool includeMediumLabel = GetCurrentProcessIntegrityRid() >= IntegrityMediumRid;
+            string sddl = BuildSharedMemorySddl(userSid, includeMediumLabel);
+
+            IntPtr pSD = IntPtr.Zero;
+            IntPtr hMap = IntPtr.Zero;
+            try
             {
-                return null;
+                uint sdSize;
+                if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, out pSD, out sdSize))
+                {
+                    int sdErr = Marshal.GetLastWin32Error();
+                    throw new Win32Exception(sdErr, "ConvertStringSecurityDescriptorToSecurityDescriptorW failed (err=" + sdErr + ").");
+                }
+
+                var sa = new SECURITY_ATTRIBUTES
+                {
+                    nLength = (uint)Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)),
+                    lpSecurityDescriptor = pSD,
+                    bInheritHandle = false
+                };
+
+                uint sizeHigh = (uint)((ulong)size >> 32);
+                uint sizeLow = (uint)((ulong)size & 0xFFFFFFFFUL);
+                hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, ref sa, PAGE_READWRITE, sizeHigh, sizeLow, name);
+                int lastErr = Marshal.GetLastWin32Error();
+
+                if (hMap == IntPtr.Zero)
+                    throw new Win32Exception(lastErr, "CreateFileMappingW failed for '" + name + "' (err=" + lastErr + ").");
+
+                if (lastErr == ERROR_ALREADY_EXISTS)
+                    throw new IOException("Shared memory segment already exists: " + name);
+
+                return MemoryMappedFile.OpenExisting(name, MemoryMappedFileRights.ReadWrite, HandleInheritability.None);
+            }
+            finally
+            {
+                if (hMap != IntPtr.Zero) CloseHandle(hMap);
+                if (pSD != IntPtr.Zero) LocalFree(pSD);
             }
         }
 
@@ -370,6 +417,15 @@ namespace LcdFusion
         }
 
         [StructLayout(LayoutKind.Sequential)]
+        private struct SECURITY_ATTRIBUTES
+        {
+            public uint nLength;
+            public IntPtr lpSecurityDescriptor;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool bInheritHandle;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
         private struct SID_AND_ATTRIBUTES
         {
             public IntPtr Sid;
@@ -393,6 +449,15 @@ namespace LcdFusion
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern IntPtr LocalFree(IntPtr hMem);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateFileMappingW(
+            IntPtr hFile,
+            ref SECURITY_ATTRIBUTES lpFileMappingAttributes,
+            uint flProtect,
+            uint dwMaximumSizeHigh,
+            uint dwMaximumSizeLow,
+            string lpName);
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetShellWindow();
@@ -436,14 +501,35 @@ namespace LcdFusion
     //  2) Standard Process.Start (--ipc over stdin/stdout)
     internal sealed class RendererChildProcess : IDisposable
     {
+        private sealed class SafeNativeProcessHandle : SafeHandleZeroOrMinusOneIsInvalid
+        {
+            public SafeNativeProcessHandle(IntPtr handle) : base(true)
+            {
+                SetHandle(handle);
+            }
+
+            protected override bool ReleaseHandle()
+            {
+                return CloseHandle(handle);
+            }
+        }
+
+        private const int IpcPipeBufferSize = 65536;
+        private static readonly int HostPid = SafeGetCurrentPid();
         private static int _pipeCounter;
 
         private Process _managedProcess;
-        private IntPtr _nativeProcessHandle;
+        private SafeNativeProcessHandle _nativeProcessHandle;
         private NamedPipeServerStream _pipeIn;
         private NamedPipeServerStream _pipeOut;
         private int _pid;
-        private bool _disposed;
+        private volatile bool _disposed;
+
+        private static int SafeGetCurrentPid()
+        {
+            try { using (Process p = Process.GetCurrentProcess()) return p.Id; }
+            catch { return 0; }
+        }
 
         public StreamWriter Stdin { get; private set; }
         public StreamReader Stdout { get; private set; }
@@ -577,20 +663,19 @@ namespace LcdFusion
         private static string CreateIpcPipePair(out NamedPipeServerStream pipeIn, out NamedPipeServerStream pipeOut)
         {
             int seq = Interlocked.Increment(ref _pipeCounter);
-            int pid = Process.GetCurrentProcess().Id;
-            string pipeBase = string.Format("LcdFusion_WpeCtl_{0}_{1}", pid, seq);
+            string pipeBase = string.Format("LcdFusion_WpeCtl_{0}_{1}", HostPid, seq);
             PipeSecurity sec = RendererSecurity.CreatePipeSecurity();
 
             pipeIn = sec != null
-                ? new NamedPipeServerStream(pipeBase + "_in", PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096, sec)
-                : new NamedPipeServerStream(pipeBase + "_in", PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096);
+                ? NamedPipeServerStreamAcl.Create(pipeBase + "_in", PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, IpcPipeBufferSize, IpcPipeBufferSize, sec)
+                : new NamedPipeServerStream(pipeBase + "_in", PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, IpcPipeBufferSize, IpcPipeBufferSize);
             RendererSecurity.ApplyMediumMandatoryLabelIfElevated(pipeIn.SafePipeHandle);
 
             try
             {
                 pipeOut = sec != null
-                    ? new NamedPipeServerStream(pipeBase + "_out", PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096, sec)
-                    : new NamedPipeServerStream(pipeBase + "_out", PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096);
+                    ? NamedPipeServerStreamAcl.Create(pipeBase + "_out", PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, IpcPipeBufferSize, IpcPipeBufferSize, sec)
+                    : new NamedPipeServerStream(pipeBase + "_out", PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, IpcPipeBufferSize, IpcPipeBufferSize);
                 RendererSecurity.ApplyMediumMandatoryLabelIfElevated(pipeOut.SafePipeHandle);
             }
             catch
@@ -606,11 +691,15 @@ namespace LcdFusion
         private static bool WaitForPipesOrExit(IAsyncResult arIn, IAsyncResult arOut, Func<bool> hasExited, int timeoutMs)
         {
             var sw = Stopwatch.StartNew();
+            WaitHandle whIn = arIn.AsyncWaitHandle;
+            WaitHandle whOut = arOut.AsyncWaitHandle;
             while (sw.ElapsedMilliseconds < timeoutMs)
             {
                 if (arIn.IsCompleted && arOut.IsCompleted) return true;
                 if (hasExited()) return false;
-                Thread.Sleep(20);
+                int remain = (int)Math.Max(1, Math.Min(50, timeoutMs - sw.ElapsedMilliseconds));
+                if (!arIn.IsCompleted) whIn.WaitOne(remain);
+                else if (!arOut.IsCompleted) whOut.WaitOne(remain);
             }
             return arIn.IsCompleted && arOut.IsCompleted;
         }
@@ -690,7 +779,7 @@ namespace LcdFusion
 
                 child = new RendererChildProcess
                 {
-                    _nativeProcessHandle = pi.hProcess,
+                    _nativeProcessHandle = new SafeNativeProcessHandle(pi.hProcess),
                     _pipeIn = pipeIn,
                     _pipeOut = pipeOut,
                     _pid = (int)pi.dwProcessId,
@@ -730,13 +819,28 @@ namespace LcdFusion
             get
             {
                 if (_disposed) return true;
-                if (_managedProcess != null)
+                Process mp = _managedProcess;
+                if (mp != null)
                 {
-                    try { return _managedProcess.HasExited; }
+                    try { return mp.HasExited; }
                     catch { return true; }
                 }
-                if (_nativeProcessHandle != IntPtr.Zero)
-                    return WaitForSingleObject(_nativeProcessHandle, 0) == WAIT_OBJECT_0;
+                SafeNativeProcessHandle h = _nativeProcessHandle;
+                if (h != null && !h.IsInvalid && !h.IsClosed)
+                {
+                    bool added = false;
+                    try
+                    {
+                        h.DangerousAddRef(ref added);
+                        if (added)
+                            return WaitForSingleObject(h.DangerousGetHandle(), 0) == WAIT_OBJECT_0;
+                    }
+                    catch { return true; }
+                    finally
+                    {
+                        if (added) h.DangerousRelease();
+                    }
+                }
                 return true;
             }
         }
@@ -745,16 +849,28 @@ namespace LcdFusion
         {
             get
             {
-                if (_managedProcess != null)
+                Process mp = _managedProcess;
+                if (mp != null)
                 {
-                    try { return _managedProcess.ExitCode; }
+                    try { return mp.ExitCode; }
                     catch { return -1; }
                 }
-                if (_nativeProcessHandle != IntPtr.Zero)
+                SafeNativeProcessHandle h = _nativeProcessHandle;
+                if (h != null && !h.IsInvalid && !h.IsClosed)
                 {
-                    uint code;
-                    if (GetExitCodeProcess(_nativeProcessHandle, out code))
-                        return unchecked((int)code);
+                    bool added = false;
+                    try
+                    {
+                        h.DangerousAddRef(ref added);
+                        uint code;
+                        if (added && GetExitCodeProcess(h.DangerousGetHandle(), out code))
+                            return unchecked((int)code);
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (added) h.DangerousRelease();
+                    }
                 }
                 return -1;
             }
@@ -762,26 +878,53 @@ namespace LcdFusion
 
         public bool WaitForExit(int timeoutMs)
         {
-            if (_managedProcess != null)
+            Process mp = _managedProcess;
+            if (mp != null)
             {
-                try { return _managedProcess.WaitForExit(timeoutMs); }
+                try { return mp.WaitForExit(timeoutMs); }
                 catch { return true; }
             }
-            if (_nativeProcessHandle != IntPtr.Zero)
-                return WaitForSingleObject(_nativeProcessHandle, (uint)Math.Max(0, timeoutMs)) == WAIT_OBJECT_0;
+            SafeNativeProcessHandle h = _nativeProcessHandle;
+            if (h != null && !h.IsInvalid && !h.IsClosed)
+            {
+                bool added = false;
+                try
+                {
+                    h.DangerousAddRef(ref added);
+                    if (added)
+                        return WaitForSingleObject(h.DangerousGetHandle(), (uint)Math.Max(0, timeoutMs)) == WAIT_OBJECT_0;
+                }
+                catch { return true; }
+                finally
+                {
+                    if (added) h.DangerousRelease();
+                }
+            }
             return true;
         }
 
         public void Kill()
         {
-            if (_managedProcess != null)
+            Process mp = _managedProcess;
+            if (mp != null)
             {
-                try { if (!_managedProcess.HasExited) _managedProcess.Kill(); } catch { }
+                try { if (!mp.HasExited) mp.Kill(); } catch { }
                 return;
             }
-            if (_nativeProcessHandle != IntPtr.Zero)
+            SafeNativeProcessHandle h = _nativeProcessHandle;
+            if (h != null && !h.IsInvalid && !h.IsClosed)
             {
-                try { TerminateProcess(_nativeProcessHandle, 1); } catch { }
+                bool added = false;
+                try
+                {
+                    h.DangerousAddRef(ref added);
+                    if (added) TerminateProcess(h.DangerousGetHandle(), 1);
+                }
+                catch { }
+                finally
+                {
+                    if (added) h.DangerousRelease();
+                }
             }
         }
 
@@ -806,15 +949,15 @@ namespace LcdFusion
             try { if (Stderr != null) Stderr.Dispose(); } catch { }
             Stderr = null;
 
-            if (_managedProcess != null)
+            Process mp = Interlocked.Exchange(ref _managedProcess, null);
+            if (mp != null)
             {
-                try { _managedProcess.Dispose(); } catch { }
-                _managedProcess = null;
+                try { mp.Dispose(); } catch { }
             }
-            if (_nativeProcessHandle != IntPtr.Zero)
+            SafeNativeProcessHandle h = Interlocked.Exchange(ref _nativeProcessHandle, null);
+            if (h != null)
             {
-                CloseHandle(_nativeProcessHandle);
-                _nativeProcessHandle = IntPtr.Zero;
+                try { h.Dispose(); } catch { }
             }
         }
 
@@ -909,7 +1052,6 @@ namespace LcdFusion
         private readonly string _wallpaperDir;
         private readonly string _assetsDir;
         private readonly string _screenTag;
-        private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private readonly Stopwatch _healthyWatch = new Stopwatch();
         private readonly Dictionary<string, object> _properties = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
@@ -922,14 +1064,23 @@ namespace LcdFusion
         private MemoryMappedFile _mmf;
         private MemoryMappedViewAccessor _view;
         private string _shmName = "";
-        private int _width;
-        private int _height;
-        private int _fps;
+        private volatile int _width;
+        private volatile int _height;
+        private volatile int _logicalWidth;
+        private volatile int _logicalHeight;
+        private volatile int _fps;
         private FitMode _fit = FitMode.Fill;
-        private bool _paused;
+        private volatile bool _paused;
         private volatile bool _disposed;
+        private int _restarting;
 
-        private ulong _lastSeq;
+        private long _lastSeqLong;
+        private ulong _lastSeq
+        {
+            get { return unchecked((ulong)Interlocked.Read(ref _lastSeqLong)); }
+            set { Interlocked.Exchange(ref _lastSeqLong, unchecked((long)value)); }
+        }
+        private ulong _bitmapSeq;
         private bool _hasFrame;
         private byte[] _stagingBytes;
         private Bitmap _frameBitmap;
@@ -956,12 +1107,12 @@ namespace LcdFusion
         private bool _blackStreakWarnLogged;
         private bool _firstSensorsLogged;
 
-        public WallpaperFrameSource(ScreenId screen, string rendererExe, string wallpaperDir, string assetsDir, int width, int height, int fps, Dictionary<string, object> initialProps = null, Dictionary<string, object> gpuSelection = null)
-            : this(screen.ToString(), rendererExe, wallpaperDir, assetsDir, width, height, fps, initialProps, gpuSelection)
+        public WallpaperFrameSource(ScreenId screen, string rendererExe, string wallpaperDir, string assetsDir, int width, int height, int fps, Dictionary<string, object> initialProps = null, Dictionary<string, object> gpuSelection = null, FitMode initialFit = FitMode.Fill, int logicalWidth = 0, int logicalHeight = 0)
+            : this(screen.ToString(), rendererExe, wallpaperDir, assetsDir, width, height, fps, initialProps, gpuSelection, initialFit, logicalWidth, logicalHeight)
         {
         }
 
-        public WallpaperFrameSource(string screenTag, string rendererExe, string wallpaperDir, string assetsDir, int width, int height, int fps, Dictionary<string, object> initialProps = null, Dictionary<string, object> gpuSelection = null)
+        public WallpaperFrameSource(string screenTag, string rendererExe, string wallpaperDir, string assetsDir, int width, int height, int fps, Dictionary<string, object> initialProps = null, Dictionary<string, object> gpuSelection = null, FitMode initialFit = FitMode.Fill, int logicalWidth = 0, int logicalHeight = 0)
         {
             _screenTag = string.IsNullOrWhiteSpace(screenTag) ? "Screen" : screenTag.Trim();
             _rendererExe = rendererExe ?? "";
@@ -969,7 +1120,10 @@ namespace LcdFusion
             _assetsDir = assetsDir ?? "";
             _width = ClampDim(width);
             _height = ClampDim(height);
+            _logicalWidth = logicalWidth > 0 ? ClampDim(logicalWidth) : _width;
+            _logicalHeight = logicalHeight > 0 ? ClampDim(logicalHeight) : _height;
             _fps = ClampFps(fps);
+            _fit = initialFit;
             if (gpuSelection != null && gpuSelection.Count > 0)
                 _gpuSelection = new Dictionary<string, object>(gpuSelection);
 
@@ -992,6 +1146,7 @@ namespace LcdFusion
         }
 
         public bool IsAnimated { get { return true; } }
+        public ulong FrameSequence { get { return _lastSeq; } }
         public string StatusError { get { return _lastError; } }
         public string StatusErrorCode { get { return _lastErrorCode; } }
         public string BackendName { get { return _backendName; } }
@@ -999,6 +1154,8 @@ namespace LcdFusion
         public ulong LastFrameSequence { get { return _lastSeq; } }
         public int RenderWidth { get { return _width; } }
         public int RenderHeight { get { return _height; } }
+        public int LogicalWidth { get { return _logicalWidth; } }
+        public int LogicalHeight { get { return _logicalHeight; } }
         public bool IsDeElevated { get { return _isDeElevated; } }
         public string LaunchMode { get { return _launchMode; } }
         public int RestartCount { get { lock (_sync) { return _totalRestarts; } } }
@@ -1095,36 +1252,88 @@ namespace LcdFusion
                     _consecutiveCrashes = 0;
                 }
 
-                if (_pendingRestart && !_paused && !_fatalProtocolError && _clock.ElapsedMilliseconds >= _nextRestartMs)
+                bool triggerRestart = false;
+                if (_pendingRestart && !_paused && !_fatalProtocolError && _clock.ElapsedMilliseconds >= _nextRestartMs &&
+                    Interlocked.CompareExchange(ref _restarting, 1, 0) == 0)
                 {
                     _pendingRestart = false;
-                    try
+                    triggerRestart = true;
+                }
+                if (!triggerRestart) return;
+            }
+
+            // Spawn restarting child process on ThreadPool OFF _sync and OFF ContentEngine's render loop!
+            System.Threading.Tasks.Task.Run(delegate
+            {
+                try
+                {
+                    StartChildAsync();
+                }
+                finally
+                {
+                    Volatile.Write(ref _restarting, 0);
+                }
+            });
+        }
+
+        private void StartChildAsync()
+        {
+            string exe;
+            string workDir;
+            lock (_sync)
+            {
+                if (_disposed) return;
+                exe = _rendererExe;
+                workDir = Path.GetDirectoryName(exe) ?? "";
+            }
+
+            RendererChildProcess child = null;
+            try
+            {
+                child = RendererChildProcess.Start(exe, "--ipc", workDir);
+                lock (_sync)
+                {
+                    if (_disposed)
                     {
-                        StartChildAndLoadLocked();
-                        _totalRestarts++;
+                        try { child.Kill(); child.Dispose(); } catch { }
+                        return;
                     }
-                    catch (Exception ex)
-                    {
+                    AttachStartedChildAndLoadLocked(child);
+                    child = null;
+                    _totalRestarts++;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (child != null) { try { child.Kill(); child.Dispose(); } catch { } }
+                lock (_sync)
+                {
+                    if (!_disposed)
                         ScheduleOrExhaustRestartLocked(-1, ex.Message);
-                    }
                 }
             }
         }
 
-        public void EnsureSizeAndFps(int width, int height, int fps, FitMode fit = FitMode.Fill)
+        public void EnsureSizeAndFps(int width, int height, int fps, FitMode fit = FitMode.Fill, int logicalWidth = 0, int logicalHeight = 0)
         {
             int w = ClampDim(width);
             int h = ClampDim(height);
+            int lw = logicalWidth > 0 ? ClampDim(logicalWidth) : w;
+            int lh = logicalHeight > 0 ? ClampDim(logicalHeight) : h;
             int f = ClampFps(fps);
+            if (_disposed) return;
+            if (w == _width && h == _height && lw == _logicalWidth && lh == _logicalHeight && f == _fps && fit == _fit) return;
 
             lock (_sync)
             {
                 if (_disposed) return;
-                if (w == _width && h == _height && f == _fps && fit == _fit) return;
+                if (w == _width && h == _height && lw == _logicalWidth && lh == _logicalHeight && f == _fps && fit == _fit) return;
 
                 bool sizeChanged = (w != _width || h != _height);
                 _width = w;
                 _height = h;
+                _logicalWidth = lw;
+                _logicalHeight = lh;
                 _fps = f;
                 _fit = fit;
 
@@ -1142,17 +1351,27 @@ namespace LcdFusion
                     oldView = _view;
                     CreateSharedMemoryLocked(w, h);
                     _lastSeq = 0;
+                    _bitmapSeq = 0;
+                    _childStartedAtMs = _clock.ElapsedMilliseconds;
+                    _stallWarnLogged = false;
                 }
 
-                SendCommandLocked(new Dictionary<string, object>
+                var cmd = new Dictionary<string, object>
                 {
                     { "cmd", "resize" },
                     { "width", w },
                     { "height", h },
+                    { "logicalWidth", lw },
+                    { "logicalHeight", lh },
                     { "fps", f },
-                    { "fit", FitModeToWire(fit) },
-                    { "shm", _shmName }
-                });
+                    { "fit", FitModeToWire(fit) }
+                };
+                // Only send "shm" when dimensions changed; sending "shm" on FPS/fit-only updates causes
+                // wpe-renderer to reopen SHM and reset frameSeq = 0 unnecessarily.
+                if (sizeChanged)
+                    cmd["shm"] = _shmName;
+
+                SendCommandLocked(cmd);
 
                 if (sizeChanged)
                     DisposeMapping(oldMmf, oldView);
@@ -1168,6 +1387,7 @@ namespace LcdFusion
 
         public void SetPaused(bool paused)
         {
+            if (_disposed || _paused == paused) return;
             lock (_sync)
             {
                 if (_disposed || _paused == paused) return;
@@ -1212,7 +1432,7 @@ namespace LcdFusion
             }
         }
 
-        public void SetSensors(Dictionary<string, object> data)
+        public void SetSensors(Dictionary<string, object> data, string preSerializedCommandLine = null)
         {
             if (data == null || data.Count == 0) return;
             lock (_sync)
@@ -1221,12 +1441,106 @@ namespace LcdFusion
                 _lastSensors = data;
                 if (_child != null && !_child.HasExited)
                 {
-                    SendCommandLocked(new Dictionary<string, object>
+                    if (!string.IsNullOrEmpty(preSerializedCommandLine))
                     {
-                        { "cmd", "sensors" },
-                        { "data", data }
-                    });
+                        SendRawCommandLocked("sensors", preSerializedCommandLine);
+                    }
+                    else
+                    {
+                        SendCommandLocked(new Dictionary<string, object>
+                        {
+                            { "cmd", "sensors" },
+                            { "data", data }
+                        });
+                    }
                 }
+            }
+        }
+
+        private unsafe bool TryReadConsistentShmLocked(ref byte[] dest, out int outW, out int outH, out ulong outSeq)
+        {
+            outW = 0; outH = 0; outSeq = 0;
+            if (_disposed || _view == null) return false;
+
+            Thread.MemoryBarrier();
+            uint magic = _view.ReadUInt32(WallpaperIpcProtocol.OffsetMagic);
+            if (magic != WallpaperIpcProtocol.Magic) return false;
+
+            int w = (int)_view.ReadUInt32(WallpaperIpcProtocol.OffsetWidth);
+            int h = (int)_view.ReadUInt32(WallpaperIpcProtocol.OffsetHeight);
+            int stride = (int)_view.ReadUInt32(WallpaperIpcProtocol.OffsetStride);
+            if (w != _width || h != _height || stride != w * 4 || w <= 0 || h <= 0) return false;
+
+            int slotBytes = stride * h;
+            if (dest == null || dest.Length != slotBytes)
+                dest = new byte[slotBytes];
+
+            byte* basePtr = null;
+            _view.SafeMemoryMappedViewHandle.AcquirePointer(ref basePtr);
+            try
+            {
+                if (basePtr == null) return false;
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    ulong seqBefore = _view.ReadUInt64(WallpaperIpcProtocol.OffsetFrameSeq);
+                    if (seqBefore == 0) return false;
+                    Thread.MemoryBarrier();
+
+                    uint slot = _view.ReadUInt32(WallpaperIpcProtocol.OffsetActiveSlot) & 1u;
+                    long offset = WallpaperIpcProtocol.HeaderSize + (long)slot * slotBytes;
+                    fixed (byte* pDst = dest)
+                    {
+                        Buffer.MemoryCopy(basePtr + offset, pDst, slotBytes, slotBytes);
+                    }
+                    Thread.MemoryBarrier();
+
+                    ulong seqAfter = _view.ReadUInt64(WallpaperIpcProtocol.OffsetFrameSeq);
+                    if (seqAfter == seqBefore)
+                    {
+                        outW = w;
+                        outH = h;
+                        outSeq = seqBefore;
+                        return true;
+                    }
+                }
+                // All 3 seqlock attempts saw concurrent writer wrap; drop torn frame and retry next tick.
+                return false;
+            }
+            finally
+            {
+                if (basePtr != null)
+                    _view.SafeMemoryMappedViewHandle.ReleasePointer();
+            }
+        }
+
+        /// <summary>
+        /// Zero-GDI+ fast-path: copies the latest SHM frame directly into caller's BGRA buffer (skipping _stagingBytes + GDI+ Bitmap).
+        /// Returns true if a valid frame is present in dst (either newly copied or already matching callerSeq).
+        /// </summary>
+        public bool TryCopyDirectBgra(ref byte[] dst, int expectedW, int expectedH, ref ulong callerSeq)
+        {
+            lock (_sync)
+            {
+                if (_disposed || _view == null || expectedW != _width || expectedH != _height) return false;
+
+                Thread.MemoryBarrier();
+                ulong seq = _view.ReadUInt64(WallpaperIpcProtocol.OffsetFrameSeq);
+                int slotBytes = expectedW * expectedH * 4;
+                if (seq == 0) return false;
+
+                if (seq == callerSeq && callerSeq != 0 && dst != null && dst.Length == slotBytes)
+                    return true;
+
+                int w, h;
+                ulong copiedSeq;
+                if (!TryReadConsistentShmLocked(ref dst, out w, out h, out copiedSeq))
+                    return callerSeq != 0 && dst != null && dst.Length == slotBytes;
+
+                callerSeq = copiedSeq;
+                _lastSeq = copiedSeq;
+                _hasFrame = true;
+                LogBlackFrameDiagnosticsLocked(dst, w, h, w * 4, copiedSeq);
+                return true;
             }
         }
 
@@ -1237,44 +1551,26 @@ namespace LcdFusion
                 if (_disposed || _view == null) return _hasFrame ? _frameBitmap : null;
 
                 Thread.MemoryBarrier();
-                uint magic = _view.ReadUInt32(WallpaperIpcProtocol.OffsetMagic);
-                if (magic != WallpaperIpcProtocol.Magic) return _hasFrame ? _frameBitmap : null;
+                ulong seqCheck = _view.ReadUInt64(WallpaperIpcProtocol.OffsetFrameSeq);
+                if (seqCheck == 0 || (seqCheck == _bitmapSeq && _bitmapSeq != 0 && _hasFrame && _frameBitmap != null))
+                    return _hasFrame ? _frameBitmap : null;
 
-                ulong seq = _view.ReadUInt64(WallpaperIpcProtocol.OffsetFrameSeq);
-                if (seq == 0 || seq == _lastSeq) return _hasFrame ? _frameBitmap : null;
+                int w, h;
+                ulong seq;
+                if (!TryReadConsistentShmLocked(ref _stagingBytes, out w, out h, out seq))
+                    return _hasFrame ? _frameBitmap : null;
 
-                int w = (int)_view.ReadUInt32(WallpaperIpcProtocol.OffsetWidth);
-                int h = (int)_view.ReadUInt32(WallpaperIpcProtocol.OffsetHeight);
-                int stride = (int)_view.ReadUInt32(WallpaperIpcProtocol.OffsetStride);
-                if (w != _width || h != _height || stride != w * 4) return _hasFrame ? _frameBitmap : null;
-
+                int stride = w * 4;
                 int slotBytes = stride * h;
-                if (_stagingBytes == null || _stagingBytes.Length != slotBytes)
-                    _stagingBytes = new byte[slotBytes];
-
-                // Double-buffered lock-free read with sequence check to prevent mid-copy tearing.
-                ulong copiedSeq = seq;
-                for (int attempt = 0; attempt < 2; attempt++)
-                {
-                    uint slot = _view.ReadUInt32(WallpaperIpcProtocol.OffsetActiveSlot) & 1u;
-                    long offset = WallpaperIpcProtocol.HeaderSize + (long)slot * slotBytes;
-                    _view.ReadArray(offset, _stagingBytes, 0, slotBytes);
-                    Thread.MemoryBarrier();
-                    ulong seqAfter = _view.ReadUInt64(WallpaperIpcProtocol.OffsetFrameSeq);
-                    copiedSeq = seqAfter;
-                    if (seqAfter == seq) break;
-                    seq = seqAfter;
-                }
-                seq = copiedSeq;
 
                 if (_frameBitmap == null || _frameBitmap.Width != w || _frameBitmap.Height != h)
                 {
                     if (_frameBitmap != null) { try { _frameBitmap.Dispose(); } catch { } }
-                    _frameBitmap = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+                    _frameBitmap = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
                 }
 
                 Rectangle rect = new Rectangle(0, 0, w, h);
-                BitmapData data = _frameBitmap.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                BitmapData data = _frameBitmap.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
                 try
                 {
                     if (data.Stride == stride)
@@ -1292,41 +1588,44 @@ namespace LcdFusion
                     _frameBitmap.UnlockBits(data);
                 }
 
+                _bitmapSeq = seq;
                 _lastSeq = seq;
                 _hasFrame = true;
-
-                // Diagnostic pixel luma sample (8x8 grid = 64 samples, negligible overhead)
-                if (!_firstFrameLogged || !_nonBlackFrameLogged)
-                {
-                    int maxRgb;
-                    int avgLuma;
-                    bool allBlack = SampleBgraBlackCheck(_stagingBytes, w, h, stride, out maxRgb, out avgLuma);
-                    long elapsed = _clock.ElapsedMilliseconds - _childStartedAtMs;
-                    if (!_firstFrameLogged)
-                    {
-                        _firstFrameLogged = true;
-                        AppLogger.Info("WpeFrame:" + _screenTag, string.Format(
-                            "First SHM frame gen={0} pid={1} seq={2} size={3}x{4} allBlack={5} maxRgb={6} avgLuma={7} elapsedMs={8} ctx=({9})",
-                            _generation, _child != null ? _child.ProcessId : 0, seq, w, h, allBlack, maxRgb, avgLuma, elapsed,
-                            AppLogger.DescribeSessionContext()));
-                    }
-                    if (!allBlack)
-                    {
-                        _nonBlackFrameLogged = true;
-                        AppLogger.Info("WpeFrame:" + _screenTag, string.Format(
-                            "First NON-BLACK SHM frame gen={0} pid={1} seq={2} maxRgb={3} avgLuma={4} elapsedMs={5}",
-                            _generation, _child != null ? _child.ProcessId : 0, seq, maxRgb, avgLuma, elapsed));
-                    }
-                    else if (!_blackStreakWarnLogged && elapsed >= 10000)
-                    {
-                        _blackStreakWarnLogged = true;
-                        AppLogger.Warn("WpeFrame:" + _screenTag, string.Format(
-                            "STILL ALL-BLACK SHM frames after 10s! gen={0} pid={1} seq={2} maxRgb={3} avgLuma={4} ctx=({5})",
-                            _generation, _child != null ? _child.ProcessId : 0, seq, maxRgb, avgLuma,
-                            AppLogger.DescribeSessionContext()));
-                    }
-                }
+                LogBlackFrameDiagnosticsLocked(_stagingBytes, w, h, stride, seq);
                 return _frameBitmap;
+            }
+        }
+
+        private void LogBlackFrameDiagnosticsLocked(byte[] bgra, int w, int h, int stride, ulong seq)
+        {
+            if (!_firstFrameLogged || (!_nonBlackFrameLogged && !_blackStreakWarnLogged))
+            {
+                int maxRgb;
+                int avgLuma;
+                bool allBlack = SampleBgraBlackCheck(bgra, w, h, stride, out maxRgb, out avgLuma);
+                long elapsed = _clock.ElapsedMilliseconds - _childStartedAtMs;
+                if (!_firstFrameLogged)
+                {
+                    _firstFrameLogged = true;
+                    AppLogger.Info("WpeFrame:" + _screenTag, string.Format(
+                        "First SHM frame gen={0} pid={1} seq={2} size={3}x{4} allBlack={5} maxRgb={6} avgLuma={7} elapsedMs={8}",
+                        _generation, _child != null ? _child.ProcessId : 0, seq, w, h, allBlack, maxRgb, avgLuma, elapsed));
+                }
+                if (!allBlack)
+                {
+                    _nonBlackFrameLogged = true;
+                    AppLogger.Info("WpeFrame:" + _screenTag, string.Format(
+                        "First NON-BLACK SHM frame gen={0} pid={1} seq={2} maxRgb={3} avgLuma={4} elapsedMs={5}",
+                        _generation, _child != null ? _child.ProcessId : 0, seq, maxRgb, avgLuma, elapsed));
+                }
+                else if (!_blackStreakWarnLogged && elapsed >= 10000)
+                {
+                    _blackStreakWarnLogged = true;
+                    AppLogger.Warn("WpeFrame:" + _screenTag, string.Format(
+                        "STILL ALL-BLACK SHM frames after 10s! gen={0} pid={1} seq={2} maxRgb={3} avgLuma={4} ctx=({5})",
+                        _generation, _child != null ? _child.ProcessId : 0, seq, maxRgb, avgLuma,
+                        AppLogger.DescribeSessionContext()));
+                }
             }
         }
 
@@ -1369,11 +1668,19 @@ namespace LcdFusion
 
         private void StartChildAndLoadLocked()
         {
+            string workDir = Path.GetDirectoryName(_rendererExe) ?? "";
+            RendererChildProcess child = RendererChildProcess.Start(_rendererExe, "--ipc", workDir);
+            AttachStartedChildAndLoadLocked(child);
+        }
+
+        private void AttachStartedChildAndLoadLocked(RendererChildProcess child)
+        {
             MemoryMappedFile oldMmf = _mmf;
             MemoryMappedViewAccessor oldView = _view;
             CreateSharedMemoryLocked(_width, _height);
             DisposeMapping(oldMmf, oldView);
             _lastSeq = 0;
+            _bitmapSeq = 0;
             _readyReceived = false;
             _healthyWatch.Reset();
             _childStartedAtMs = _clock.ElapsedMilliseconds;
@@ -1384,14 +1691,12 @@ namespace LcdFusion
             _firstSensorsLogged = false;
 
             int gen = ++_generation;
-            string workDir = Path.GetDirectoryName(_rendererExe) ?? "";
-            RendererChildProcess child = RendererChildProcess.Start(_rendererExe, "--ipc", workDir);
             _child = child;
             _isDeElevated = child.IsDeElevated;
             _launchMode = child.LaunchMode;
             AppLogger.Info("WpeIpc:" + _screenTag, string.Format(
-                "Started child gen={0} pid={1} mode={2} deElevated={3} size={4}x{5} fps={6} fit={7} paused={8} shm='{9}' dir='{10}'",
-                gen, child.ProcessId, child.LaunchMode, child.IsDeElevated, _width, _height, _fps, _fit, _paused, _shmName, _wallpaperDir));
+                "Started child gen={0} pid={1} mode={2} deElevated={3} size={4}x{5} logical={6}x{7} fps={8} fit={9} paused={10} shm='{11}' dir='{12}'",
+                gen, child.ProcessId, child.LaunchMode, child.IsDeElevated, _width, _height, _logicalWidth, _logicalHeight, _fps, _fit, _paused, _shmName, _wallpaperDir));
 
             var stdoutThread = new Thread(() => ReadStdoutLoop(child, gen))
             {
@@ -1400,12 +1705,15 @@ namespace LcdFusion
             };
             stdoutThread.Start();
 
-            var stderrThread = new Thread(() => ReadStderrLoop(child, gen))
+            if (child.Stderr != null)
             {
-                IsBackground = true,
-                Name = "WPE-Stderr-" + _screenTag + "-" + gen
-            };
-            stderrThread.Start();
+                var stderrThread = new Thread(() => ReadStderrLoop(child, gen))
+                {
+                    IsBackground = true,
+                    Name = "WPE-Stderr-" + _screenTag + "-" + gen
+                };
+                stderrThread.Start();
+            }
 
             var loadCmd = new Dictionary<string, object>
             {
@@ -1414,6 +1722,8 @@ namespace LcdFusion
                 { "assets", _assetsDir },
                 { "width", _width },
                 { "height", _height },
+                { "logicalWidth", _logicalWidth },
+                { "logicalHeight", _logicalHeight },
                 { "fps", _fps },
                 { "fit", FitModeToWire(_fit) },
                 { "shm", _shmName }
@@ -1522,40 +1832,64 @@ namespace LcdFusion
             return sb.Length > 0 ? sb.ToString() : "scr";
         }
 
+        private static readonly int CurrentHostPid = GetHostPid();
+
+        private static int GetHostPid()
+        {
+            try { using (Process p = Process.GetCurrentProcess()) return p.Id; }
+            catch { return 0; }
+        }
+
         private void CreateSharedMemoryLocked(int width, int height)
         {
             int seq = Interlocked.Increment(ref _shmCounter);
-            int pid = Process.GetCurrentProcess().Id;
-            _shmName = string.Format(@"Local\LcdFusion_Wpe_{0}_{1}_{2}", pid, SanitizeShmTag(_screenTag), seq);
+            string newName = string.Format(@"Local\LcdFusion_Wpe_{0}_{1}_{2}", CurrentHostPid, SanitizeShmTag(_screenTag), seq);
 
             long size = WallpaperIpcProtocol.CalculateMappingSize(width, height);
-            MemoryMappedFileSecurity sec = RendererSecurity.CreateSharedMemorySecurity();
-            _mmf = sec != null
-                ? MemoryMappedFile.CreateNew(_shmName, size, MemoryMappedFileAccess.ReadWrite, MemoryMappedFileOptions.None, sec, HandleInheritability.None)
-                : MemoryMappedFile.CreateNew(_shmName, size, MemoryMappedFileAccess.ReadWrite);
+            MemoryMappedFile newMmf = null;
+            MemoryMappedViewAccessor newView = null;
+            try
+            {
+                newMmf = RendererSecurity.CreateSecuredSharedMemory(newName, size);
+                newView = newMmf.CreateViewAccessor(0, size, MemoryMappedFileAccess.ReadWrite);
 
-            RendererSecurity.ApplyMediumMandatoryLabelIfElevated(_mmf.SafeMemoryMappedFileHandle);
-            _view = _mmf.CreateViewAccessor(0, size, MemoryMappedFileAccess.ReadWrite);
+                newView.Write(WallpaperIpcProtocol.OffsetMagic, WallpaperIpcProtocol.Magic);
+                newView.Write(WallpaperIpcProtocol.OffsetVersion, WallpaperIpcProtocol.Version);
+                newView.Write(WallpaperIpcProtocol.OffsetWidth, (uint)width);
+                newView.Write(WallpaperIpcProtocol.OffsetHeight, (uint)height);
+                newView.Write(WallpaperIpcProtocol.OffsetStride, (uint)(width * 4));
+                newView.Write(WallpaperIpcProtocol.OffsetActiveSlot, 0u);
+                newView.Write(WallpaperIpcProtocol.OffsetFrameSeq, 0UL);
+                newView.Write(WallpaperIpcProtocol.OffsetState, WallpaperIpcProtocol.StateInit);
+                Thread.MemoryBarrier();
 
-            _view.Write(WallpaperIpcProtocol.OffsetMagic, WallpaperIpcProtocol.Magic);
-            _view.Write(WallpaperIpcProtocol.OffsetVersion, WallpaperIpcProtocol.Version);
-            _view.Write(WallpaperIpcProtocol.OffsetWidth, (uint)width);
-            _view.Write(WallpaperIpcProtocol.OffsetHeight, (uint)height);
-            _view.Write(WallpaperIpcProtocol.OffsetStride, (uint)(width * 4));
-            _view.Write(WallpaperIpcProtocol.OffsetActiveSlot, 0u);
-            _view.Write(WallpaperIpcProtocol.OffsetFrameSeq, 0UL);
-            _view.Write(WallpaperIpcProtocol.OffsetState, WallpaperIpcProtocol.StateInit);
-            Thread.MemoryBarrier();
+                _shmName = newName;
+                _mmf = newMmf;
+                _view = newView;
+                newMmf = null;
+                newView = null;
+            }
+            finally
+            {
+                DisposeMapping(newMmf, newView);
+            }
         }
 
         private void SendCommandLocked(Dictionary<string, object> payload)
         {
+            object cmdObj;
+            string cmdName = (payload != null && payload.TryGetValue("cmd", out cmdObj) && cmdObj != null) ? Convert.ToString(cmdObj) : "";
+            string line;
+            try { line = JsonSerializer.Serialize(payload); }
+            catch (Exception ex) { AppLogger.Error("WpeIpc:" + _screenTag, "Serialize command failed", ex); return; }
+            SendRawCommandLocked(cmdName, line);
+        }
+
+        private void SendRawCommandLocked(string cmdName, string line)
+        {
             try
             {
                 if (_child == null || _child.Stdin == null || _child.HasExited) return;
-                object cmdObj;
-                string cmdName = (payload != null && payload.TryGetValue("cmd", out cmdObj) && cmdObj != null) ? Convert.ToString(cmdObj) : "";
-                string line = _json.Serialize(payload);
                 if (!string.Equals(cmdName, "sensors", StringComparison.OrdinalIgnoreCase))
                 {
                     AppLogger.Info("WpeIpc:" + _screenTag, "TX[pid=" + _child.ProcessId + "] " + line);
@@ -1574,6 +1908,8 @@ namespace LcdFusion
                 {
                     _lastErrorCode = "IPC_WRITE_ERROR";
                     _lastError = "Renderer IPC error: " + ex.Message;
+                    KillAndDetachChildLocked();
+                    ScheduleOrExhaustRestartLocked(-4, _lastError);
                 }
             }
         }
@@ -1592,16 +1928,14 @@ namespace LcdFusion
             }
             catch { }
 
-            // Detect unexpected EOF / crash promptly instead of waiting only for polling.
+            // Detect unexpected EOF / crash promptly without holding _sync across WaitForExit(150).
+            if (!_disposed && !child.HasExited)
+                try { child.WaitForExit(150); } catch { }
+
             lock (_sync)
             {
-                if (!_disposed && generation == _generation && ReferenceEquals(_child, child))
-                {
-                    // Brief wait so OS finishes recording exit code if stdout closed right before termination.
-                    if (!child.HasExited) child.WaitForExit(150);
-                    if (child.HasExited)
-                        HandleUnexpectedExitLocked();
-                }
+                if (!_disposed && generation == _generation && ReferenceEquals(_child, child) && child.HasExited)
+                    HandleUnexpectedExitLocked();
             }
         }
 
@@ -1620,93 +1954,119 @@ namespace LcdFusion
             catch { }
         }
 
+        private static bool TryGetJsonString(JsonElement obj, string name, out string value)
+        {
+            JsonElement prop;
+            if (obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(name, out prop))
+            {
+                switch (prop.ValueKind)
+                {
+                    case JsonValueKind.String:
+                        value = prop.GetString();
+                        return value != null;
+                    case JsonValueKind.Number:
+                        value = prop.GetRawText();
+                        return true;
+                    case JsonValueKind.True:
+                        value = "true";
+                        return true;
+                    case JsonValueKind.False:
+                        value = "false";
+                        return true;
+                }
+            }
+            value = null;
+            return false;
+        }
+
         private void HandleEventLine(string line, int generation)
         {
             try
             {
-                var obj = _json.DeserializeObject(line) as Dictionary<string, object>;
-                if (obj == null) return;
-                object evObj;
-                if (!obj.TryGetValue("event", out evObj) || evObj == null) return;
-                string ev = Convert.ToString(evObj);
-
-                lock (_sync)
+                using (JsonDocument doc = JsonDocument.Parse(line))
                 {
-                    if (_disposed || generation != _generation) return;
+                    JsonElement root = doc.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object) return;
+                    string ev;
+                    if (!TryGetJsonString(root, "event", out ev)) return;
 
-                    if (string.Equals(ev, "ready", StringComparison.OrdinalIgnoreCase))
+                    lock (_sync)
                     {
-                        _lastError = null;
-                        _lastErrorCode = null;
-                        _fatalProtocolError = false;
-                        _readyReceived = true;
-                        _healthyWatch.Restart();
-                        object backendObj;
-                        if (obj.TryGetValue("backend", out backendObj) && backendObj != null)
-                            _backendName = Convert.ToString(backendObj);
-                        object gpuObj;
-                        if (obj.TryGetValue("gpu", out gpuObj) && gpuObj != null)
-                            _activeGpuName = Convert.ToString(gpuObj);
-                        AppLogger.Info("WpeIpc:" + _screenTag, string.Format(
-                            "RX ready: gen={0} pid={1} backend='{2}' gpu='{3}' elapsedMs={4}",
-                            generation, _child != null ? _child.ProcessId : 0, _backendName, _activeGpuName,
-                            _clock.ElapsedMilliseconds - _childStartedAtMs));
-                        if (_lastSensors != null && _lastSensors.Count > 0 && _child != null && !_child.HasExited)
+                        if (_disposed || generation != _generation) return;
+
+                        if (string.Equals(ev, "ready", StringComparison.OrdinalIgnoreCase))
                         {
-                            SendCommandLocked(new Dictionary<string, object>
+                            _lastError = null;
+                            _lastErrorCode = null;
+                            _fatalProtocolError = false;
+                            _readyReceived = true;
+                            _healthyWatch.Restart();
+                            string backend;
+                            if (TryGetJsonString(root, "backend", out backend))
+                                _backendName = backend;
+                            string gpu;
+                            if (TryGetJsonString(root, "gpu", out gpu))
+                                _activeGpuName = gpu;
+                            AppLogger.Info("WpeIpc:" + _screenTag, string.Format(
+                                "RX ready: gen={0} pid={1} backend='{2}' gpu='{3}' elapsedMs={4}",
+                                generation, _child != null ? _child.ProcessId : 0, _backendName, _activeGpuName,
+                                _clock.ElapsedMilliseconds - _childStartedAtMs));
+                            if (_lastSensors != null && _lastSensors.Count > 0 && _child != null && !_child.HasExited)
                             {
-                                { "cmd", "sensors" },
-                                { "data", _lastSensors }
-                            });
+                                SendCommandLocked(new Dictionary<string, object>
+                                {
+                                    { "cmd", "sensors" },
+                                    { "data", _lastSensors }
+                                });
+                            }
                         }
-                    }
-                    else if (string.Equals(ev, "error", StringComparison.OrdinalIgnoreCase))
-                    {
-                        object codeObj;
-                        string code = (obj.TryGetValue("code", out codeObj) && codeObj != null)
-                            ? Convert.ToString(codeObj)
-                            : "RENDERER_ERROR";
-                        object msgObj;
-                        string msg = (obj.TryGetValue("message", out msgObj) && msgObj != null)
-                            ? Convert.ToString(msgObj)
-                            : "Unknown renderer error";
-                        _lastErrorCode = code;
-                        _lastError = msg;
-
-                        bool nonRec = IsNonRecoverableErrorCode(code);
-                        AppLogger.Error("WpeIpc:" + _screenTag, string.Format(
-                            "RX error: gen={0} pid={1} code='{2}' nonRecoverable={3} message='{4}'",
-                            generation, _child != null ? _child.ProcessId : 0, code, nonRec, msg));
-
-                        if (nonRec)
+                        else if (string.Equals(ev, "error", StringComparison.OrdinalIgnoreCase))
                         {
-                            _fatalProtocolError = true;
-                            _pendingRestart = false;
+                            string code;
+                            if (!TryGetJsonString(root, "code", out code))
+                                code = "RENDERER_ERROR";
+                            string msg;
+                            if (!TryGetJsonString(root, "message", out msg))
+                                msg = "Unknown renderer error";
+                            _lastErrorCode = code;
+                            _lastError = msg;
+
+                            bool nonRec = IsNonRecoverableErrorCode(code);
+                            AppLogger.Error("WpeIpc:" + _screenTag, string.Format(
+                                "RX error: gen={0} pid={1} code='{2}' nonRecoverable={3} message='{4}'",
+                                generation, _child != null ? _child.ProcessId : 0, code, nonRec, msg));
+
+                            if (nonRec)
+                            {
+                                _fatalProtocolError = true;
+                                _pendingRestart = false;
+                            }
+                            else if (!_readyReceived && !_pendingRestart && !_restartExhausted)
+                            {
+                                // Transient startup/load failure (e.g. cold-boot timeout or GPU/SHM hiccup):
+                                // child stays alive on `continue;` in IPC loop, so recycle it with backoff.
+                                AppLogger.Warn("WpeIpc:" + _screenTag, "Recycling child after transient load error: " + code);
+                                KillAndDetachChildLocked();
+                                ScheduleOrExhaustRestartLocked(-3, code + ": " + msg);
+                            }
                         }
-                        else if (!_readyReceived && !_pendingRestart && !_restartExhausted)
+                        else if (string.Equals(ev, "status", StringComparison.OrdinalIgnoreCase))
                         {
-                            // Transient startup/load failure (e.g. cold-boot timeout or GPU/SHM hiccup):
-                            // child stays alive on `continue;` in IPC loop, so recycle it with backoff.
-                            AppLogger.Warn("WpeIpc:" + _screenTag, "Recycling child after transient load error: " + code);
-                            KillAndDetachChildLocked();
-                            ScheduleOrExhaustRestartLocked(-3, code + ": " + msg);
+                            string st;
+                            if (!TryGetJsonString(root, "state", out st)) st = "";
+                            AppLogger.Info("WpeIpc:" + _screenTag, "RX status: gen=" + generation + " pid=" + (_child != null ? _child.ProcessId : 0) + " state=" + st);
                         }
-                    }
-                    else if (string.Equals(ev, "status", StringComparison.OrdinalIgnoreCase))
-                    {
-                        object stObj;
-                        string st = (obj.TryGetValue("state", out stObj) && stObj != null) ? Convert.ToString(stObj) : "";
-                        AppLogger.Info("WpeIpc:" + _screenTag, "RX status: gen=" + generation + " pid=" + (_child != null ? _child.ProcessId : 0) + " state=" + st);
-                    }
-                    else if (string.Equals(ev, "log", StringComparison.OrdinalIgnoreCase))
-                    {
-                        object lvlObj, msgObj;
-                        string lvl = (obj.TryGetValue("level", out lvlObj) && lvlObj != null) ? Convert.ToString(lvlObj) : "INFO";
-                        string msg = (obj.TryGetValue("message", out msgObj) && msgObj != null) ? Convert.ToString(msgObj) : "";
-                        string cat = "WpeChild:" + _screenTag + ":" + (_child != null ? _child.ProcessId : 0);
-                        if (string.Equals(lvl, "ERROR", StringComparison.OrdinalIgnoreCase)) AppLogger.Error(cat, msg);
-                        else if (string.Equals(lvl, "WARN", StringComparison.OrdinalIgnoreCase)) AppLogger.Warn(cat, msg);
-                        else AppLogger.Info(cat, msg);
+                        else if (string.Equals(ev, "log", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string lvl;
+                            if (!TryGetJsonString(root, "level", out lvl)) lvl = "INFO";
+                            string msg;
+                            if (!TryGetJsonString(root, "message", out msg)) msg = "";
+                            string cat = "WpeChild:" + _screenTag + ":" + (_child != null ? _child.ProcessId : 0);
+                            if (string.Equals(lvl, "ERROR", StringComparison.OrdinalIgnoreCase)) AppLogger.Error(cat, msg);
+                            else if (string.Equals(lvl, "WARN", StringComparison.OrdinalIgnoreCase)) AppLogger.Warn(cat, msg);
+                            else AppLogger.Info(cat, msg);
+                        }
                     }
                 }
             }
@@ -1722,50 +2082,52 @@ namespace LcdFusion
 
         public void Dispose()
         {
+            RendererChildProcess child;
+            MemoryMappedFile mmf;
+            MemoryMappedViewAccessor view;
+            Bitmap bmp;
+
             lock (_sync)
             {
                 if (_disposed) return;
                 _disposed = true;
                 _pendingRestart = false;
 
-                RendererChildProcess child = _child;
+                child = _child;
                 _child = null;
-
-                if (child != null)
-                {
-                    try
-                    {
-                        if (child.Stdin != null && !child.HasExited)
-                        {
-                            string line = _json.Serialize(new Dictionary<string, object> { { "cmd", "quit" } });
-                            child.Stdin.WriteLine(line);
-                        }
-                    }
-                    catch { }
-
-                    child.CloseStdin();
-
-                    try
-                    {
-                        if (!child.HasExited && !child.WaitForExit(400))
-                            child.Kill();
-                    }
-                    catch { }
-
-                    try { child.Dispose(); } catch { }
-                }
-
-                DisposeMapping(_mmf, _view);
+                mmf = _mmf;
+                view = _view;
                 _mmf = null;
                 _view = null;
-
-                if (_frameBitmap != null)
-                {
-                    try { _frameBitmap.Dispose(); } catch { }
-                    _frameBitmap = null;
-                }
+                bmp = _frameBitmap;
+                _frameBitmap = null;
                 _stagingBytes = null;
             }
+
+            // Perform blocking quit/WaitForExit(400)/Kill strictly OUTSIDE _sync so engine/UI locks are never held.
+            if (child != null)
+            {
+                try
+                {
+                    if (child.Stdin != null && !child.HasExited)
+                        child.Stdin.WriteLine("{\"cmd\":\"quit\"}");
+                }
+                catch { }
+
+                child.CloseStdin();
+
+                try
+                {
+                    if (!child.HasExited && !child.WaitForExit(400))
+                        child.Kill();
+                }
+                catch { }
+
+                try { child.Dispose(); } catch { }
+            }
+
+            DisposeMapping(mmf, view);
+            if (bmp != null) { try { bmp.Dispose(); } catch { } }
         }
 
         private static void DisposeMapping(MemoryMappedFile mmf, MemoryMappedViewAccessor view)

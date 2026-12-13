@@ -12,8 +12,9 @@ namespace LcdFusion.Drivers.Usb
     /// Status-Link (Bulk OUT 0x02 / IN 0x82) queries model/resolution and sets backlight;
     /// Panel-Link (Bulk OUT 0x01) streams raw RGB565 little-endian frames with 1.0s keepalive.
     /// </summary>
-    internal sealed class UsbBeadaPanelDriver : ILcdDriver
+    internal sealed class UsbBeadaPanelDriver : ILcdDriver, IDynamicPanelDriver
     {
+        public event Action PanelChanged;
         public const ushort VendorId = 0x4E58;
         public const ushort ProductId = 0x1001;
         public const byte EpPanelOut = 0x01;
@@ -130,27 +131,51 @@ namespace LcdFusion.Drivers.Usb
 
         public DirectSendResult PushBgra(byte[] bgra, int width, int height, Rectangle? dirtyRect = null)
         {
+            if (_disposed) return new DirectSendResult(false, "Driver disposed.");
             if (bgra == null || width <= 0 || height <= 0)
                 return new DirectSendResult(false, "Invalid BGRA frame.");
 
+            bool panelChanged = false;
+            DirectSendResult result;
             lock (_sync)
             {
+                if (_disposed) return new DirectSendResult(false, "Driver disposed.");
                 try
                 {
+                    int prevW = NativeWidth, prevH = NativeHeight;
                     EnsureInitializedLocked();
-                    byte[] rgb565 = PixelEncoders.ToRgb565(bgra, width, height, bigEndian: false);
-                    _usb.WriteBulk(EpPanelOut, rgb565, 0, rgb565.Length, 3000);
-                    _lastRgb565 = rgb565;
-                    _keepalive.Touch();
-                    _keepalive.Start();
-                    return new DirectSendResult(true, DisplayName + " active.");
+                    if (NativeWidth != prevW || NativeHeight != prevH)
+                        panelChanged = true;
+
+                    // Prevent Panel-Link pixel stream desync if probed panel resolution differs from caller frame.
+                    if (width != NativeWidth || height != NativeHeight)
+                    {
+                        result = new DirectSendResult(true, DisplayName + " resolution synced.");
+                    }
+                    else
+                    {
+                        int needed = width * height * 2;
+                        if (_lastRgb565 == null || _lastRgb565.Length != needed)
+                            _lastRgb565 = new byte[needed];
+                        PixelEncoders.ToRgb565Into(bgra, width, height, bigEndian: false, _lastRgb565, 0);
+                        _usb.WriteBulk(EpPanelOut, _lastRgb565, 0, needed, 3000);
+                        _keepalive.Touch();
+                        _keepalive.Start();
+                        result = new DirectSendResult(true, DisplayName + " active.");
+                    }
                 }
                 catch (Exception ex)
                 {
                     ResetLocked();
-                    return new DirectSendResult(false, ex.Message);
+                    result = new DirectSendResult(false, ex.Message);
                 }
             }
+            if (panelChanged)
+            {
+                Action handler = PanelChanged;
+                if (handler != null) { try { handler(); } catch { } }
+            }
+            return result;
         }
 
         public DirectSendResult PushBitmap(Bitmap bmp)

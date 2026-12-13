@@ -26,9 +26,42 @@ namespace LcdFusion
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
+        [ThreadStatic]
+        private static ResourceDictionary _shared;
+
+        /// <summary>
+        /// Thread-local cached and frozen ResourceDictionary parsed once per UI/STA thread.
+        /// Eliminates repeated XamlReader.Parse overhead across MainWindow, SettingsWindow, AboutDialog, and TrayMenuWindow.
+        /// </summary>
+        public static ResourceDictionary Shared
+        {
+            get
+            {
+                ResourceDictionary dict = _shared;
+                if (dict == null)
+                {
+                    dict = ParseAndFreeze();
+                    _shared = dict;
+                }
+                return dict;
+            }
+        }
+
         public static ResourceDictionary Build()
         {
-            return (ResourceDictionary)XamlReader.Parse(Xaml);
+            return Shared;
+        }
+
+        private static ResourceDictionary ParseAndFreeze()
+        {
+            var dict = (ResourceDictionary)XamlReader.Parse(Xaml);
+            foreach (object key in dict.Keys)
+            {
+                var freezable = dict[key] as Freezable;
+                if (freezable != null && freezable.CanFreeze && !freezable.IsFrozen)
+                    freezable.Freeze();
+            }
+            return dict;
         }
 
         public static void ApplyDarkTitleBar(Window window)
@@ -186,6 +219,9 @@ namespace LcdFusion
             </Trigger>
             <Trigger Property='IsPressed' Value='True'>
               <Setter TargetName='bd' Property='Background' Value='#455E8BFF'/>
+            </Trigger>
+            <Trigger Property='IsEnabled' Value='False'>
+              <Setter TargetName='bd' Property='Opacity' Value='0.35'/>
             </Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>

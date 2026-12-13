@@ -65,7 +65,8 @@ namespace LcdFusion
                 _anchorPx = new NativePoint { X = fallback.X, Y = fallback.Y };
             }
 
-            Resources.MergedDictionaries.Add(Theme.Build());
+            if (Application.Current == null || Application.Current.Resources.MergedDictionaries.Count == 0)
+                Resources.MergedDictionaries.Add(Theme.Shared);
 
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;

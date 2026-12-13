@@ -1,7 +1,7 @@
 name: Build & Release
 
-# Code/build changes on main produce a new versioned portable build and publish
-# it as a GitHub Release. Version = 1.0.<run number> (monotonic per run).
+# Code/build changes on main run automated tests, produce a versioned portable build
+# with SHA-256 checksum, and publish it as a GitHub Release.
 on:
   push:
     branches: [ main ]
@@ -9,9 +9,11 @@ on:
       - 'Directory.Build.props'
       - 'LcdFusion.slnx'
       - 'LcdFusion/**'
+      - 'LcdFusion.Tests/**'
       - 'protocol/**'
       - 'tools/**'
       - 'pack.ps1'
+      - '.github/workflows/**'
   workflow_dispatch:
 
 permissions:
@@ -29,9 +31,22 @@ jobs:
         with:
           fetch-depth: 0
 
+      # 8.0.x provides the net8.0-windows Desktop Runtime for LcdFusion.Tests.exe & wpe-renderer.exe;
+      # 9.0.x provides .slnx solution format support (requires .NET SDK >= 9.0.200).
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '9.0.x'
+          dotnet-version: |
+            8.0.x
+            9.0.x
+
+      - name: Build solution
+        run: dotnet build LcdFusion.slnx -c Release
+
+      - name: Run automated tests
+        shell: pwsh
+        run: |
+          & ".\LcdFusion.Tests\bin\Release\LcdFusion.Tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Generate changelog
         shell: pwsh
@@ -72,6 +87,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v$env:VERSION" "LcdFusion-$env:VERSION-portable.zip" `
+          gh release create "v$env:VERSION" `
+            "LcdFusion-$env:VERSION-portable.zip" `
+            "LcdFusion-$env:VERSION-portable.zip.sha256" `
             --title "LCD Fusion v$env:VERSION" `
             --notes-file RELEASE_CHANGELOG.md

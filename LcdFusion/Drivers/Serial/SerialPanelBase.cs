@@ -47,7 +47,14 @@ namespace LcdFusion.Drivers.Serial
         public int NativeWidth { get; protected set; }
         public int NativeHeight { get; protected set; }
         public DriverCapabilities Capabilities { get; }
-        public bool IsConnected { get { return Port != null && Port.IsOpen; } }
+        public bool IsConnected
+        {
+            get
+            {
+                ISerialTransport p = Port;
+                return !Disposed && p != null && p.IsOpen;
+            }
+        }
         public int Brightness { get { return CurrentBrightness; } }
 
         protected virtual int BaudRate { get { return 115200; } }
@@ -73,11 +80,13 @@ namespace LcdFusion.Drivers.Serial
 
         public DirectSendResult PushBgra(byte[] bgra, int width, int height, Rectangle? dirtyRect = null)
         {
+            if (Disposed) return new DirectSendResult(false, "Driver disposed.");
             if (bgra == null || width <= 0 || height <= 0)
                 return new DirectSendResult(false, "Invalid BGRA frame.");
 
             lock (Sync)
             {
+                if (Disposed) return new DirectSendResult(false, "Driver disposed.");
                 try
                 {
                     EnsureOpenLocked();
